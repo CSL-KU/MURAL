@@ -288,7 +288,10 @@ class NuScenesDataset(DatasetTemplate):
         dt = kwargs['det_elapsed_musec'] if 'det_elapsed_musec' in kwargs else None
         do_calib = (int(os.getenv('CALIBRATION', '0')) > 0)
         print('Do calibration flag is', do_calib)
-        es = "train" if do_calib else eval_set_map[self.dataset_cfg.VERSION]
+        if do_calib:
+            es = "mini_train" if self.dataset_cfg.VERSION == 'v1.0-mini' else "train"
+        else:
+            es = eval_set_map[self.dataset_cfg.VERSION]
         nusc_eval = NuScenesEval(
             nusc,
             config=eval_config,
@@ -320,7 +323,10 @@ class NuScenesDataset(DatasetTemplate):
         }
 
         do_calib = (int(os.getenv('CALIBRATION', '0')) > 0)
-        es = "train" if do_calib else eval_set_map[self.dataset_cfg.VERSION]
+        if do_calib:
+            es = "mini_train" if self.dataset_cfg.VERSION == 'v1.0-mini' else "train"
+        else:
+            es = eval_set_map[self.dataset_cfg.VERSION]
         nusc_eval = TrackingEval(
             config=cfg,
             result_path=res_path,

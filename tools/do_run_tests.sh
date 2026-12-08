@@ -4,10 +4,9 @@ unset OMP_NUM_THREADS USE_ALV1 TASKSET CFG_FILE CKPT_FILE DEADLINE_RANGE_MS DATA
 unset FIXED_RES_IDX
 
 export IGNORE_DL_MISS=0
-export DATASET_PERIOD=250
 export OMP_NUM_THREADS=2
 
-link_data 250
+link_data $DATASET_PERIOD
 
 export CALIBRATION=0
 # The three numbers following "methods" define the deadline range BGN STEP END

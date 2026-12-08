@@ -1,6 +1,41 @@
 #!/bin/bash
 SPLITS_PY_DIR="/root/nuscenes-devkit/python-sdk/nuscenes/utils"
-DATASET="trainval" #"mini"
+
+# nuScenes split selection: "mini" or "trainval".
+# Drives the dataset version (v1.0-$DATASET), the dataset config yaml, and is
+# exported so the Python utilities use the same split.
+NUSC_SPLIT=${NUSC_SPLIT:-mini}
+export NUSC_SPLIT
+DATASET="$NUSC_SPLIT"
+
+NUSC_SH_UTILS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+NUSC_DATASET_CFGS_DIR="$NUSC_SH_UTILS_DIR/cfgs/dataset_configs"
+NUSC_MINI_CFG="$NUSC_DATASET_CFGS_DIR/nuscenes_mini_dataset.yaml"
+NUSC_TRAINVAL_CFG="$NUSC_DATASET_CFGS_DIR/nuscenes_trainval_dataset.yaml"
+NUSC_DATASET_CFG_LINK="$NUSC_DATASET_CFGS_DIR/nuscenes_dataset.yaml"
+
+# Point the symlink used by the model configs
+# (cfgs/dataset_configs/nuscenes_dataset.yaml) at the selected split's yaml.
+nusc_set_split()
+{
+	local cfg target
+	DATASET="${NUSC_SPLIT:-$DATASET}"
+	case "$DATASET" in
+		mini)
+			cfg="$NUSC_MINI_CFG"; target="nuscenes_mini_dataset.yaml" ;;
+		trainval)
+			cfg="$NUSC_TRAINVAL_CFG"; target="nuscenes_trainval_dataset.yaml" ;;
+		*)
+			echo "Unknown NUSC_SPLIT='$DATASET' (expected 'mini' or 'trainval')" >&2
+			return 1 ;;
+	esac
+	if [[ ! -e "$cfg" ]]; then
+		echo "Dataset config not found for split '$DATASET': $cfg" >&2
+		return 1
+	fi
+	ln -sfn "$target" "$NUSC_DATASET_CFG_LINK"
+	echo "Using nuScenes split '$DATASET' (dataset config -> $target)"
+}
 
 nusc_link_tables()
 {
@@ -55,10 +90,11 @@ save_data()
 gen_data()
 {
 	clear_data
+	nusc_set_split || return 1
 	pushd ..
 	python -m pcdet.datasets.nuscenes.nuscenes_dataset \
 		--func create_nuscenes_infos \
-		--cfg_file tools/cfgs/dataset_configs/nuscenes_dataset.yaml \
+		--cfg_file "$NUSC_DATASET_CFG_LINK" \
 		--version v1.0-$DATASET
 	popd
 	sleep 1
@@ -66,14 +102,22 @@ gen_data()
 
 link_data()
 {
+	if [ -z "$1" ]; then
+		echo "link_data: missing period argument (e.g. link_data \$DATASET_PERIOD)" >&2
+		return 1
+	fi
+	local period="$1"
+	export DATASET_PERIOD="$period"
+	# Prepare the dataset for this period if it has not been prepared yet.
+	./nusc_dataset_prep.sh || return 1
 	nusc_revert_tables
-	nusc_link_tables "nusc_tables_and_dicts/$1/tables"
+	nusc_link_tables "nusc_tables_and_dicts/$period/tables"
 	for f in token_to_anns.json token_to_pos.json
 	do
 		rm -f $f
-		ln -s "nusc_tables_and_dicts/$1/$f"
+		ln -s "nusc_tables_and_dicts/$period/$f"
 	done
-	link_infos $1
+	link_infos "$period"
 }
 
 

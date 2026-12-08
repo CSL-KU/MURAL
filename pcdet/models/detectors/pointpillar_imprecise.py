@@ -828,8 +828,9 @@ class PointPillarImprecise(Detector3DTemplate):
         for i in range(1, self._num_stages+1):
             for j in range(hstart, self.dense_head.num_heads+1):
                 self._calib_test_cases.append((i,j))
-        nusc = NuScenes(version='v1.0-mini', \
-                dataroot='../data/nuscenes/v1.0-mini', verbose=True)
+        nusc_version = self.dataset.dataset_cfg.VERSION
+        nusc = NuScenes(version=nusc_version, \
+                dataroot=str(self.dataset.root_path), verbose=True)
         gc.disable()
 
         if self._default_method == self.IMPR_Dryrun:

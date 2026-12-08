@@ -277,7 +277,8 @@ class MURALCalibrator():
             self.dense_ops_times_ms[int(sz)//self.dense_inp_slice_sz - 1] = latency99perc
 
         self.postprocess_wcet_ms = np.percentile(self.calib_data_dict['postprocess_times_ms'], 90)
-        self.maptobev_wcet_ms = np.percentile(self.calib_data_dict['maptobev_times_ms'], 90)
+        if self.maptobev_exits:
+            self.maptobev_wcet_ms = np.percentile(self.calib_data_dict['maptobev_times_ms'], 90)
 
         if 'e2e_times_ms' in self.calib_data_dict:
             self.e2e_times_ms_arr = np.array(self.calib_data_dict['e2e_times_ms'])

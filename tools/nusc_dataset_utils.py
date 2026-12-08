@@ -16,7 +16,10 @@ from pyquaternion import Quaternion
 import matplotlib.pyplot as plt
 
 import nuscenes.utils.splits
-all_scenes = set(nuscenes.utils.splits.train + nuscenes.utils.splits.val)
+if os.getenv('NUSC_SPLIT', 'mini') == 'mini':
+    all_scenes = set(nuscenes.utils.splits.mini_train + nuscenes.utils.splits.mini_val)
+else:
+    all_scenes = set(nuscenes.utils.splits.train + nuscenes.utils.splits.val)
 nusc = None
 
 
@@ -52,7 +55,9 @@ classes = ['car', 'truck', 'construction_vehicle', 'bus', 'trailer',
 
 def read_nusc():
     global nusc
-    nusc = NuScenes(version='v1.0-trainval', dataroot='../data/nuscenes/v1.0-trainval', verbose=True)
+    split = os.getenv('NUSC_SPLIT', 'mini')
+    version = 'v1.0-' + split
+    nusc = NuScenes(version=version, dataroot='../data/nuscenes/' + version, verbose=True)
     #nusc.list_scenes()
 
 # atan2 to quaternion:

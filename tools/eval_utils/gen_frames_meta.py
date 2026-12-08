@@ -24,7 +24,8 @@ def parse_args():
     parser.add_argument("--work_dir", type=str, default="./frames/",
             help="the dir to save logs and tracking results")
     parser.add_argument("--root", type=str, default="../data/nuscenes")
-    parser.add_argument("--version", type=str, default='v1.0-trainval')
+    parser.add_argument("--version", type=str,
+            default='v1.0-' + os.getenv('NUSC_SPLIT', 'mini'))
 
     args = parser.parse_args()
 
@@ -41,7 +42,7 @@ def save_first_frame():
     elif args.version == 'v1.0-test':
         scenes = splits.test 
     elif args.version == 'v1.0-mini':
-        scenes = splits.mini_val
+        scenes = splits.mini_train if do_calib > 0 else splits.mini_val
     else:
         raise ValueError("unknown")
 

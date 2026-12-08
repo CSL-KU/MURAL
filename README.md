@@ -43,46 +43,56 @@ docker buildx build . --build-arg CUDA_ARCH="8.7" -t kucsl/mural:jetson-orin
 
 ### 3. Run Docker Container
 
-**Define the Following Environment Variables:**
-- `NUSCENES_PATH`: Path to your nuScenes dataset. The hierarchy of the dataset folder should be as follows:
-```
-nuscenes/
-└── v1.0-trainval/
-    │── samples/
-    │── sweeps/
-    │── maps/
-    └── v1.0-trainval/
-```
-- `MODELS_PATH`: Path to the downloaded model checkpoint files.
+Put the MURAL repository, the nuScenes dataset, and the model checkpoints inside a single `anytime` folder on the host. The whole folder is mounted into the container at `/root/anytime`, so the layout on the host looks like this:
 
-Once they are defined, run the following command for x86 systems:
+```
+anytime/
+├── MURAL/                  # this repository
+├── datasets/
+│   └── nuscenes/
+│       └── v1.0-trainval/  # or v1.0-mini/
+│           │── samples/
+│           │── sweeps/
+│           │── maps/
+│           └── v1.0-trainval/
+└── models/                 # downloaded model checkpoint files
+```
+
+The whole `anytime` folder is mounted into the container at `/root/anytime`, so the repository, dataset, and checkpoints are all available there. Environment setup (paths, split selection, symlinks) is handled by `tools/env.sh` in the next step.
+
+Run the following command for x86 systems (adjust the host path to where your `anytime` folder lives):
 ```bash
 docker run --gpus all --net host -it --ipc=host --privileged \
     --cap-add=ALL --ulimit rtprio=99 --tmpfs /tmpfs \
-    -v $NUSCENES_PATH:/root/nuscenes \
-    -v $MODELS_PATH:/root/MURAL/models \
+    -v /home/dho/storage/work/anytime:/root/anytime \
     --name mural kucsl/mural:x86_nv23.10
 ```
 for NVIDIA Jetson systems, run the following instead:
 ```bash
 docker run --runtime nvidia --net host -it --privileged --cap-add=ALL \
     --ulimit rtprio=99 --tmpfs /tmpfs \
-    -v $NUSCENES_PATH:/root/nuscenes \
-    -v $MODELS_PATH:/root/MURAL/models \
+    -v /home/dho/storage/work/anytime:/root/anytime \
     -v /var/lib/nvpmodel/status:/var/lib/nvpmodel/status \
     --name mural kucsl/mural:jetson-orin
 ```
 
-### 5. Initialize the Environment
+### 4. Set Up the Environment
 
-Once inside the container (this happens automatically due to the `-it` flag), run:
+Inside the container (this happens automatically due to the `-it` flag), source `env.sh` from the `tools` directory. This will setup the environment.
 
 ```bash
-cd ~/MURAL/tools
-. initialize.sh
+cd /root/anytime/MURAL/tools
+. env.sh
 ```
 
+`env.sh` exports `NUSC_SPLIT` (the nuScenes split, `mini` by default), the dataset and model paths, and `DATASET_PERIOD`; those and other environment variables are written into a marked block in `~/.bashrc`. If any variable needs to change, adjust them in env.sh and source the script again.
+
+
 ## 📊 Running Experiments
+
+The commands below assume you are in the `tools` directory and that `env.sh` has been sourced at least once (so the variables are set in your shell via `~/.bashrc`).
+
+Dataset preparation is automatic: the calibration and test scripts call `link_data`, which prepares the nuScenes tables/infos for the configured `DATASET_PERIOD` on the first run (and skips it if they already exist).
 
 ### Calibration
 

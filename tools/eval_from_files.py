@@ -1,5 +1,6 @@
 import _init_path
 import json
+import os
 import pickle
 import sys
 import glob
@@ -21,7 +22,7 @@ def do_eval(ed_path):
         print('Skipping already evaluated.')
         return None # done already
 
-    dataset_version = 'v1.0-trainval'
+    dataset_version = 'v1.0-' + os.getenv('NUSC_SPLIT', 'mini')
     root_path = "../data/nuscenes/" + dataset_version
     loaded_nusc = NuScenes(version=dataset_version, dataroot=root_path, verbose=True)
 

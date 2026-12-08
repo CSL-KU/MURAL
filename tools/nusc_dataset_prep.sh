@@ -2,15 +2,22 @@
 
 . nusc_sh_utils.sh
 
-rm -rf token_to_*.json
-nusc_revert_tables
-
 export CALIBRATION=${CALIBRATION:-0}
-export DATASET_PERIOD=${DATASET_PERIOD:-500}
+export DATASET_PERIOD=${DATASET_PERIOD:-250}
 #export DATASET_RANGE=${DATASET_RANGE:-"48-53"}
 
 period=$DATASET_PERIOD
 TABLES_PATH="nusc_tables_and_dicts/$period"
+
+# Skip if the dataset for this period has already been prepared.
+if [ -f "$TABLES_PATH/tables/sample.json" ] && [ -d "$TABLES_PATH/generated_data" ]; then
+	echo "Dataset for period $period already prepared in $TABLES_PATH, skipping."
+	exit 0
+fi
+
+rm -rf token_to_*.json
+nusc_revert_tables
+
 rm -rf $TABLES_PATH
 mkdir -p "$TABLES_PATH/tables"
 
