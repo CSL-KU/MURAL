@@ -14,6 +14,12 @@ export SPLITS_FILE=/root/nuscenes-devkit/python-sdk/nuscenes/utils/splits.py
 
 export DATASET_PERIOD=250 # milliseconds btw samples
 
+# Persist the CUDA JIT cache on the mounted host tree. This avoids
+# recompiling PTX kernels for Orin on every new container.
+export CUDA_CACHE_PATH=${CUDA_CACHE_PATH:-$SHR_PATH/.cuda-cache}
+export CUDA_CACHE_MAXSIZE=${CUDA_CACHE_MAXSIZE:-4294967296}
+mkdir -p "$CUDA_CACHE_PATH"
+
 # Persist the exported variables in ~/.bashrc so that new shells get them
 # automatically. The block is delimited by markers and is fully replaced on
 # every run, so re-running env.sh updates the values instead of duplicating.
@@ -44,6 +50,8 @@ write_bashrc_env()
 		echo "export MODELS_PATH=$MODELS_PATH"
 		echo "export SPLITS_FILE=$SPLITS_FILE"
 		echo "export DATASET_PERIOD=$DATASET_PERIOD"
+		echo "export CUDA_CACHE_PATH=$CUDA_CACHE_PATH"
+		echo "export CUDA_CACHE_MAXSIZE=$CUDA_CACHE_MAXSIZE"
 		echo "$end"
 	} >> "$tmp"
 

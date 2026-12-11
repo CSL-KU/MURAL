@@ -22,6 +22,7 @@
 #include "buffers.h"
 #include "common.h"
 #include "logger.h"
+#include "trt_samples_compat.h"
 #include "sliceAndBatchKernel.h"
 #include "parserOnnxConfig.h"
 

@@ -77,7 +77,7 @@ torch::Tensor point_tile_mask(
   torch::Tensor mask = torch::empty({tile_coords.size(0)}, tensor_options);
   const auto stream = at::cuda::getCurrentCUDAStream().stream();
 
-  AT_DISPATCH_INTEGRAL_TYPES(tile_coords.type(), "point_tile_mask_cuda", ([&] {
+  AT_DISPATCH_INTEGRAL_TYPES(tile_coords.scalar_type(), "point_tile_mask_cuda", ([&] {
     auto sh_mem_size = chosen_tile_coords.size(0)*sizeof(scalar_t);
     point_tile_mask_cuda_kernel<scalar_t><<<num_blocks, threads_per_block, sh_mem_size, stream>>>(
       tile_coords.packed_accessor32<scalar_t,1,torch::RestrictPtrTraits>(),

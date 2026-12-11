@@ -25,7 +25,7 @@ def split_dets(cls_id_to_det_head_idx_map: torch.Tensor,
                pred_scores : torch.Tensor,
                pred_labels: torch.Tensor,
                move_to_gpu : bool) -> List[Dict[str,torch.Tensor]]:
-    det_head_mappings = cls_id_to_det_head_idx_map[pred_labels]
+    det_head_mappings = cls_id_to_det_head_idx_map.to(pred_labels.device)[pred_labels]
 
     forc_dicts : List[Dict[str,torch.Tensor]] = []
     pred_merged = torch.cat((pred_boxes, pred_scores.unsqueeze(-1),
@@ -283,12 +283,17 @@ class Forecaster(torch.nn.Module):
             self.buffer_poses.pop(0)
             self.buffer_ts.pop(0)
 
-        pose = torch.stack(self.buffer_poses)
-        ts = torch.tensor(self.buffer_ts, dtype=torch.long)
+        # Keep every tensor used by the custom op on the same device as the
+        # boxes. PyTorch >= 2.6 no longer allows mixing a CPU index/mask with a
+        # CUDA tensor, which made the forked forecasting future fail/hang.
+        device = last_pred_dict['pred_boxes'].device
+        pose = torch.stack(self.buffer_poses).to(device)
+        cur_pose = cur_pose.to(device)
+        ts = torch.tensor(self.buffer_ts, dtype=torch.long).to(device)
 
-        empty_boxes = [{'pred_boxes': torch.empty([0, 9], dtype=torch.float),
-                'pred_labels': torch.empty([0], dtype=torch.long),
-                'pred_scores': torch.empty([0], dtype=torch.float)}]
+        empty_boxes = [{'pred_boxes': torch.empty([0, 9], dtype=torch.float, device=device),
+                'pred_labels': torch.empty([0], dtype=torch.long, device=device),
+                'pred_scores': torch.empty([0], dtype=torch.float, device=device)}]
 
         boxes = torch.cat((pd['pred_boxes'] for pd in self.buffer_pred_dicts), dim=0)
         if boxes.size(0) == 0:
@@ -301,12 +306,14 @@ class Forecaster(torch.nn.Module):
         labels = labels[mask] - 1
 
         if self.score_thresh > 0:
-            scores = torch.full([boxes.size(0)], self.score_thresh * 0.9, dtype=scores.dtype)
+            scores = torch.full([boxes.size(0)], self.score_thresh * 0.9,
+                    dtype=scores.dtype, device=boxes.device)
         else:
             scores = scores[mask]
 
         pose_idx = torch.cat([
-            torch.full((self.buffer_pred_dicts[i]['pred_boxes'].size(0),), i, dtype=torch.long)
+            torch.full((self.buffer_pred_dicts[i]['pred_boxes'].size(0),), i,
+                dtype=torch.long, device=boxes.device)
             for i in range(len(self.buffer_pred_dicts))
         ], dim=0)[mask]
 

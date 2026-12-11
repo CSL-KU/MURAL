@@ -661,7 +661,8 @@ class MURAL(Detector3DTemplate):
                     output_names=self.opt_outp_names,
                     dynamic_axes=dynamic_axes,
                     opset_version=17,
-                    custom_opsets={"cuda_slicer": 17}
+                    custom_opsets={"cuda_slicer": 17},
+                    dynamo=False
             )
 
         power_mode = os.getenv('PMODE', 'UNKNOWN_POWER_MODE')

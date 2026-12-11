@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.8 FATAL_ERROR)
+cmake_minimum_required(VERSION 3.18 FATAL_ERROR)
 project(slice_and_batch_trt_plugin LANGUAGES CXX CUDA)
 set(TRT_ROOT "/root/TensorRT")
 set(TRT_INCLUDES "${TRT_ROOT}/include;${TRT_ROOT}/samples/common;${TRT_ROOT}/samples")
@@ -14,17 +14,24 @@ else()
     message(FATAL_ERROR "Unsupported architecture: ${CMAKE_SYSTEM_PROCESSOR}")
 endif()
 
-set(CMAKE_CUDA_ARCHITECTURES "61;86;87;")
+# CUDA 13 dropped sm_61 and requires at least C++17. Default to Jetson
+# AGX Orin (sm_87); callers can override with -DCUDA_ARCH=87.
+if(NOT DEFINED CUDA_ARCH)
+  set(CUDA_ARCH "8.7")
+endif()
+string(REPLACE "." "" CUDA_ARCH_NODOT "${CUDA_ARCH}")
+set(CMAKE_CUDA_ARCHITECTURES "${CUDA_ARCH_NODOT}")
+set(CMAKE_CUDA_STANDARD 17)
+set(CMAKE_CUDA_STANDARD_REQUIRED ON)
 
 add_library(slice_and_batch_lib SHARED
   src/sliceAndBatchKernel.cu  src/sliceAndBatchKernel.h  src/sliceAndBatchPlugin.cpp src/sliceAndBatchPlugin.h
   ${TRT_ROOT}/samples/common/logger.cpp 
 )
 
-# Request that slice_and_batch_lib be built with -std=c++14
 # As this is a public compile feature anything that links to slice_and_batch_lib
-# will also build with -std=c++14
-target_compile_features(slice_and_batch_lib PUBLIC cxx_std_14)
+# will also build with C++17.
+target_compile_features(slice_and_batch_lib PUBLIC cxx_std_17)
 
 # We need to explicitly state that we need all CUDA files in the slice_and_batch
 # library to be built with -dc as the member functions could be called by

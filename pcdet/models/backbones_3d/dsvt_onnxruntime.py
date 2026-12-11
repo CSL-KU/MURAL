@@ -4,8 +4,6 @@ from torch.utils.checkpoint import checkpoint
 
 from .dsvt_input_layer import DSVTInputLayer
 
-from torch.onnx import symbolic_helper as sym_help
-from torch.onnx import  _type_utils
 from typing import List
 
 def is_nested(g, self):

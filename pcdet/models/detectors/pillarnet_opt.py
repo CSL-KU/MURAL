@@ -167,6 +167,7 @@ class PillarNetOpt(Detector3DTemplate):
                     onnx_path, input_names=input_names,
                     output_names=self.opt_dense_convs_output_names,
                     opset_version=17,
+                    dynamo=False,
             )
 
         power_mode = os.getenv('PMODE', 'UNKNOWN_POWER_MODE')

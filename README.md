@@ -35,11 +35,18 @@ docker buildx build . --build-arg CUDA_ARCH="8.6" -f Dockerfile.x86 -t kucsl/mur
 
 > **Note:** The example above uses CUDA_ARCH="8.6" assuming RTX 3050. You can find your GPU's CUDA architecture number at: https://arnon.dk/matching-sm-architectures-arch-and-gencode-for-various-nvidia-cards/
 
-#### For Jetson Orin AGX
+#### For Jetson Orin AGX (JetPack 7.2)
+
+Build from the MURAL repository root:
 
 ```bash
-docker buildx build . --build-arg CUDA_ARCH="8.7" -t kucsl/mural:jetson-orin
+./docker/build_jetson_jp72.sh
 ```
+
+The script compiles the CUDA extensions and TensorRT plugin once, copies the
+resulting `.so` files into the host tree, then builds the clean runtime image
+`mural:jp72-orin`. The script uses `Dockerfile.jp72`. See
+`docker/README.md` for details.
 
 ### 3. Run Docker Container
 
@@ -69,11 +76,17 @@ docker run --gpus all --net host -it --ipc=host --privileged \
 ```
 for NVIDIA Jetson systems, run the following instead:
 ```bash
-docker run --runtime nvidia --net host -it --privileged --cap-add=ALL \
-    --ulimit rtprio=99 --tmpfs /tmpfs \
-    -v /home/dho/storage/work/anytime:/root/anytime \
+docker run --runtime nvidia --net host -it --ipc=host --privileged \
+    --cap-add=ALL --ulimit rtprio=99 --tmpfs /tmpfs \
+    -v /home/dho/anytime:/root/anytime \
     -v /var/lib/nvpmodel/status:/var/lib/nvpmodel/status \
-    --name mural kucsl/mural:jetson-orin
+    --name mural mural:jp72-orin
+```
+
+Or use the helper script, which mounts the same paths:
+
+```bash
+./docker/run_jetson_jp72.sh
 ```
 
 ### 4. Set Up the Environment

@@ -11,8 +11,20 @@ from .nuscenes.nuscenes_dataset import NuScenesDataset
 from .waymo.waymo_dataset import WaymoDataset
 from .pandaset.pandaset_dataset import PandasetDataset
 from .lyft.lyft_dataset import LyftDataset
-from .once.once_dataset import ONCEDataset
-from .argo2.argo2_dataset import Argo2Dataset
+
+# Argo2 and ONCE pull optional dependencies that have no aarch64 wheels
+# (av2/polars and opencv-python). They are not needed for nuScenes runs, so
+# keep their imports optional.
+try:
+    from .once.once_dataset import ONCEDataset
+except ImportError:
+    ONCEDataset = None
+
+try:
+    from .argo2.argo2_dataset import Argo2Dataset
+except ImportError:
+    Argo2Dataset = None
+
 from .custom.custom_dataset import CustomDataset
 
 __all__ = {

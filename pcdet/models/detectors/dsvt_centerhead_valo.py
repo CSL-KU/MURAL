@@ -6,7 +6,6 @@ import numba
 import time
 import onnx
 import onnxruntime as ort
-import onnx_graphsurgeon as gs
 import os
 import struct
 import sys
@@ -239,7 +238,8 @@ class DSVT_CenterHead_VALO(AnytimeTemplateV2):
                     onnx_path, input_names=input_names,
                     output_names=output_names, dynamic_axes=dynamic_axes,
                     opset_version=17,
-                    custom_opsets={"kucsl": 17}
+                    custom_opsets={"kucsl": 17},
+                    dynamo=False,
             )
 
         trt_path = self.model_cfg.BACKBONE_3D.OPT_PATH + '.engine'
@@ -281,6 +281,7 @@ class DSVT_CenterHead_VALO(AnytimeTemplateV2):
                     output_names=output_names, dynamic_axes=dynamic_axes,
                     opset_version=17,
                     #custom_opsets={"kucsl": 17}
+                    dynamo=False,
             )
             generated_onnx=True
 

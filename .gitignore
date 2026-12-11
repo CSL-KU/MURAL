@@ -3,6 +3,7 @@
 **egg-info**
 **dist**
 data/
+/models
 *.pyc
 venv/
 *.idea/
@@ -18,6 +19,8 @@ tools/deploy_files
 tools/calib_files
 tools/nusc_tables_and_dicts
 tools/token_to_*
+tools/eval_dict_*
+tools/eval.pkl
 install
 output
 version.py

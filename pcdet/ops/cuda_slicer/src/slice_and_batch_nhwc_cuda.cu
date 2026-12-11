@@ -70,7 +70,7 @@ torch::Tensor slice_and_batch_nhwc(
       tensor_options);
 
   auto stream = at::cuda::getCurrentCUDAStream().stream();
-  AT_DISPATCH_FLOATING_TYPES_AND_HALF(outp.type(), "slice_and_batch_nhwc", ([&] {
+  AT_DISPATCH_FLOATING_TYPES_AND_HALF(outp.scalar_type(), "slice_and_batch_nhwc", ([&] {
     slice_and_batch_nhwc_kernel<scalar_t><<<grid_dims, block_dims, 0, stream>>>(
       inp.packed_accessor32<scalar_t,4,torch::RestrictPtrTraits>(),
       slice_indices.packed_accessor32<int32_t,2,torch::RestrictPtrTraits>(),

@@ -144,7 +144,7 @@ std::vector<torch::Tensor> get_window_coors(
 //   " " << win_shape_y << " " << win_shape_z << " " <<
 //        max_num_win_x << " " << max_num_win_y << " " << max_num_win_z << " " << std::endl;
 
-  AT_DISPATCH_INTEGRAL_TYPES(coors.type(), "get_window_coors_cuda", ([&] {
+  AT_DISPATCH_INTEGRAL_TYPES(coors.scalar_type(), "get_window_coors_cuda", ([&] {
     get_window_coors_kernel<scalar_t><<<num_blocks, threads_per_block, 0, stream>>>(
         coors.packed_accessor32<scalar_t, 2, torch::RestrictPtrTraits>(),
         shift_x, shift_y, shift_z, win_shape_x, win_shape_y, win_shape_z,
