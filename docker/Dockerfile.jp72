@@ -240,5 +240,13 @@ RUN rm -rf /usr/local/cuda/compat /usr/local/cuda-13.2/compat \
 RUN mkdir -p /root/anytime && \
     git config --global --add safe.directory /root/anytime && \
     git config --global --add safe.directory /root/anytime/MURAL
+
+# Name inherited host GIDs (e.g. Jetson `debug`/`render`) that have no entry in
+# the image, so interactive bash does not print
+# "groups: cannot find name for group ID <gid>".
+COPY docker/mural_entrypoint.sh /usr/local/bin/mural_entrypoint.sh
+RUN chmod +x /usr/local/bin/mural_entrypoint.sh
+ENTRYPOINT ["/usr/local/bin/mural_entrypoint.sh"]
+
 WORKDIR /root/anytime
 CMD ["/bin/bash"]

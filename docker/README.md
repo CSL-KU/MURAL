@@ -28,6 +28,21 @@ Run:
 ./docker/run_jetson_jp72.sh
 ```
 
+The script defaults to `/bin/bash` and drops into an interactive shell in
+`/root/anytime`. If the image is ever patched with `docker commit`, pass
+`--change 'CMD ["/bin/bash"]'` so the commit does not overwrite the image CMD
+with whatever command the temporary container was running.
+
+`docker/mural_entrypoint.sh` wraps the NVIDIA entrypoint and names any
+supplementary GIDs inherited from the host that are missing from the image
+(for example Jetson's `debug` 982 and `render` 993). Without this, every
+interactive shell prints `groups: cannot find name for group ID <gid>` from
+`/etc/bash.bashrc`. The shim is host-agnostic: it reads `/proc/self/status` and
+appends `host-gid-<gid>` entries to `/etc/group` at startup.
+
+Note: MURAL's `.gitignore` ignores `*.sh`, so this new file must be added with
+`git add -f docker/mural_entrypoint.sh`.
+
 The run script mounts:
 
 ```text
