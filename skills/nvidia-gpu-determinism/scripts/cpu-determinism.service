@@ -1,0 +1,13 @@
+[Unit]
+Description=Pin CPUs to a fixed maximum-performance P-state
+Documentation=man:cpufreq-set(1)
+After=systemd-udev-settle.service
+ConditionPathExists=/sys/devices/system/cpu/cpufreq
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/cpu-determinism.sh
+
+[Install]
+WantedBy=multi-user.target

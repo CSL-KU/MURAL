@@ -22,10 +22,12 @@ and far more repeatable than a throttling cap.
    processor.max_cstate=1 systemd.unit=multi-user.target`.
 3. GPU: **remove the power cap** (restore the default), lock SM clock (`-lgc`),
    lock memory clock (`-lmc`), enable persistence (`-pm 1`).
-4. Pin the NVIDIA IRQ to a CPU on the GPU's NUMA node.
-5. Verify the clock actually holds and `clocks_throttle_reasons.active` shows no
+4. CPU: `performance` governor **and** pin `scaling_min_freq =
+   scaling_max_freq`; the governor alone does not stop DVFS.
+5. Pin the NVIDIA IRQ to a CPU on the GPU's NUMA node.
+6. Verify the clock actually holds and `clocks_throttle_reasons.active` shows no
    power-cap bit during the workload.
-6. Persist through a systemd unit; recheck after a reboot.
+7. Persist through systemd units; recheck after a reboot.
 
 ## 1. Measure before tuning
 
@@ -139,6 +141,46 @@ echo $(printf '%x' $((1 << CPU))) > /proc/irq/$irq/smp_affinity
 Pinning to a CPU on the *far* socket is a common mistake: it inflates the tail
 of host-visible GPU operations even when the median looks fine.
 
+## 3b. CPU frequency
+
+The CPU side has the same failure mode as the GPU power cap: the governor looks
+pinned but the delivered frequency still moves. On this box (`intel_cpufreq`,
+24 policies, min P-state 1.2 GHz, base 2.4 GHz, max turbo 3.2 GHz) the governor
+was already `performance`, yet `scaling_min_freq` was still 1.2 GHz, so DVFS
+was still active.
+
+Pin it explicitly:
+
+```
+scripts/cpu-determinism.sh
+```
+
+For every `/sys/devices/system/cpu/cpufreq/policy*` the script:
+
+- selects `performance` (configurable with `CPU_GOVERNOR`);
+- raises `scaling_max_freq` to `cpuinfo_max_freq` (or `CPU_MAX_FREQ`);
+- sets `scaling_min_freq` equal to the accepted maximum, which is what actually
+  removes DVFS — the governor alone does not;
+- optionally disables Intel turbo (`CPU_DISABLE_TURBO=1`);
+- sets `energy_performance_preference=performance` when the platform exposes
+  EPP (amd-pstate / intel_pstate).
+
+Turbo trade-off: with turbo enabled the *request* is the maximum turbo P-state,
+but the frequency the cores actually receive still depends on how many cores
+are busy and on package power/thermal headroom. For a hard, GPU-style fixed
+frequency, set `CPU_DISABLE_TURBO=1`; the ceiling then becomes the base
+frequency (2.4 GHz on the E5-2620 v3). Verify with:
+
+```
+grep MHz /proc/cpuinfo | sort -u
+cat /sys/devices/system/cpu/cpufreq/policy0/scaling_{min,max,cur}_freq
+```
+
+`cpu-determinism.sh --reset` releases the pin (min=`cpuinfo_min`,
+max=`cpuinfo_max`, turbo on). C-state control stays in the kernel cmdline
+(`intel_idle.max_cstate=1 processor.max_cstate=1`), which is what keeps the
+cores out of deep idle.
+
 ## 4. Choosing clocks
 
 Sweep the SM clock under a load with the shape of the real workload and record,
@@ -211,6 +253,21 @@ install -m 644 scripts/gpu-determinism.service /etc/systemd/system/
 systemctl enable --now gpu-determinism
 ```
 
+CPU frequency settings live in `/etc/default/cpu-determinism`:
+
+```
+CPU_GOVERNOR=performance
+CPU_DISABLE_TURBO=0
+```
+
+`scripts/cpu-determinism.sh` applies them. Install it alongside the GPU unit:
+
+```
+install -m 755 scripts/cpu-determinism.sh /usr/local/sbin/
+install -m 644 scripts/cpu-determinism.service /etc/systemd/system/
+systemctl enable --now cpu-determinism
+```
+
 ## 6. Verify (do this after every reboot)
 
 ```
@@ -219,7 +276,10 @@ cat /sys/kernel/debug/sched/preempt        # (full)
 cat /sys/devices/system/cpu/cpu0/cpuidle/state*/name   # POLL C1
 ls -d /sys/devices/system/node/node* | wc -l          # 1
 nvidia-smi --query-gpu=clocks.sm,clocks.mem,power.limit,persistence_mode --format=csv,noheader
-systemctl is-active gpu-determinism
+cat /sys/devices/system/cpu/cpufreq/policy0/scaling_governor      # performance
+cat /sys/devices/system/cpu/cpufreq/policy0/scaling_min_freq      # == scaling_max_freq
+cat /sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq
+systemctl is-active gpu-determinism cpu-determinism
 ```
 
 Then re-measure: p50/CV should reproduce, and
@@ -240,6 +300,10 @@ Same frame, repeated, RTX 3050:
 Host wakeup latency (cyclictest, 30 s): max 55 us -> 43 us idle, 25 us -> 11 us
 with the GPU saturated. GPU host-visible launch round trip: max 31.7 -> 18.8 us.
 
+CPU (`intel_cpufreq`, E5-2620 v3): governor `performance` alone left
+`scaling_min_freq` at 1.2 GHz; pinning min=max=3.2 GHz removed the frequency
+sweep. With `CPU_DISABLE_TURBO=1` the ceiling is the 2.4 GHz base frequency.
+
 ## 8. Lessons / gotchas
 
 - Cap removal alone took CV from 1.8 % to 0.2 %; the clock *value* mattered much
@@ -251,16 +315,23 @@ with the GPU saturated. GPU host-visible launch round trip: max 31.7 -> 18.8 us.
 - `--freeze_input` style experiments (removing CPU preprocessing) can *increase*
   relative spread: don't assume the host is the culprit without measuring.
 - Detections can stay bit-identical while timing varies by 5 %; report both.
+- A `performance` CPU governor is **not** a frequency pin. Check
+  `scaling_min_freq`; if it is below `scaling_max_freq`, DVFS is still active.
+- With turbo enabled the requested P-state can be the maximum while the
+  delivered core clock still varies with core count and package power.
 
 ## 9. Revert
 
 ```
 sudo scripts/gpu-reset.sh --disable-service   # clocks + power limit + persistence + unit
+sudo scripts/cpu-determinism.sh --reset       # governor + min/max frequency
 # kernel: drop the cmdline flags, update-grub, reboot
 ```
 
 `gpu-reset.sh --dry-run` prints what it would do without changing anything;
-`--keep-persist` leaves persistence mode alone.
+`--keep-persist` leaves persistence mode alone. `cpu-determinism.sh --reset`
+restores `min=cpuinfo_min`, `max=cpuinfo_max` and re-enables turbo; use
+`--dry-run` to preview the CPU changes too.
 
 ## Files
 
@@ -269,6 +340,10 @@ sudo scripts/gpu-reset.sh --disable-service   # clocks + power limit + persisten
 - `scripts/gpu-reset.sh` - undo it: release clock locks, restore the hardware
   default power limit, disable persistence (`--dry-run`, `--keep-persist`,
   `--disable-service`)
+- `scripts/cpu-determinism.sh` - performance governor + `scaling_min_freq =
+  scaling_max_freq` for every cpufreq policy, optional turbo disable
+  (`--dry-run`, `--reset`)
+- `scripts/cpu-determinism.service` - systemd unit that runs it at boot
 - `scripts/gpu_probe.py` - dependency-free (ctypes + CUDA driver API) launch
   latency probe: `--mode roundtrip|batch|busy`
 - `MURAL/tools/study/bench_repeat.py` - repeated same-input harness for the

@@ -27,13 +27,20 @@ cd MURAL/docker
 
 #### For x86 Systems
 
-Build the Docker image with the appropriate CUDA architecture for your GPU:
+Build from the MURAL repository root:
 
 ```bash
-docker buildx build . --build-arg CUDA_ARCH="8.6" -f Dockerfile.x86 -t kucsl/mural:x86_nv23.10
+./docker/build_x86.sh
 ```
 
-> **Note:** The example above uses CUDA_ARCH="8.6" assuming RTX 3050. You can find your GPU's CUDA architecture number at: https://arnon.dk/matching-sm-architectures-arch-and-gencode-for-various-nvidia-cards/
+The script uses `Dockerfile.x86` (Ubuntu 24.04, CUDA 13.2.1, TensorRT 10.16,
+PyTorch 2.12, Python 3.12) and produces `mural:x86-cu132`. It defaults to
+`CUDA_ARCH=8.6` for the RTX 3050; override it for other GPUs, e.g.
+`CUDA_ARCH=8.9 ./docker/build_x86.sh`. You can find your GPU's compute
+capability at:
+https://arnon.dk/matching-sm-architectures-arch-and-gencode-for-various-nvidia-cards/
+
+See `docker/README.md` for details.
 
 #### For Jetson Orin AGX (JetPack 7.2)
 
@@ -72,7 +79,11 @@ Run the following command for x86 systems (adjust the host path to where your `a
 docker run --gpus all --net host -it --ipc=host --privileged \
     --cap-add=ALL --ulimit rtprio=99 --tmpfs /tmpfs \
     -v /home/dho/storage/work/anytime:/root/anytime \
-    --name mural kucsl/mural:x86_nv23.10
+    --name mural mural:x86-cu132
+```
+or use the helper script, which derives the host path automatically:
+```bash
+./docker/run_x86.sh
 ```
 for NVIDIA Jetson systems, run the following instead:
 ```bash

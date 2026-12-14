@@ -1,4 +1,12 @@
-# Use the one suitable for your platform
-
-docker buildx build . --build-arg CUDA_ARCH="8.6" -f Dockerfile.x86 -t kucsl/mural:x86_nv23.10
-docker buildx build . --build-arg CUDA_ARCH="8.7" -t kucsl/mural:jetson-orin
+# MURAL images are built with the platform scripts:
+#
+#   Jetson AGX Orin / JetPack 7.2:
+#     ./docker/build_jetson_jp72.sh
+#     ./docker/run_jetson_jp72.sh
+#
+#   x86_64 / CUDA 13.2 (RTX 3050: CUDA_ARCH=8.6 by default):
+#     ./docker/build_x86.sh
+#     ./docker/run_x86.sh
+#
+# Both images use CUDA 13.2, TensorRT 10.16, PyTorch 2.12 and Python 3.12.
+# See docker/README.md for details.

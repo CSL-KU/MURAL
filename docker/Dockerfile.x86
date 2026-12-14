@@ -1,46 +1,257 @@
-FROM nvcr.io/nvidia/pytorch:23.10-py3
-ARG CUDA_ARCH
-RUN /bin/bash -c 'apt-get update; \
-        apt-get install -y vim tmux python-is-python3 htop ninja-build tree python3-pip libopenblas-dev git cmake; \
-	python3 -m pip install --upgrade pip; \
-        pip install -v pccm wheel SharedArray scikit-learn scikit-image av2==0.2.1 kornia==0.6.12 easydict tensorboardX alive-progress onnx==1.16.1 onnxruntime==1.20 onnx-graphsurgeon numpy==1.26.4 opencv-python==4.8.0.74'
+# MURAL image for x86_64 / CUDA 13.2
+#   Ubuntu 24.04, CUDA 13.2.1, cuDNN 9, TensorRT 10.16.x, Python 3.12
+#
+# Mirrors docker/Dockerfile.jp72 so both platforms build from the same stack:
+# same base image, Python dependencies, wheel versions and two-stage flow.
+# x86-specific differences:
+#   * CUDA_ARCH defaults to 8.6 (RTX 3050 / Ampere consumer) instead of 8.7
+#   * TensorRT is installed from the x86_64 .debs in the CUDA apt repository
+#   * the TensorRT include/lib symlinks point at x86_64-linux-gnu
+#   * PMODE defaults to pmode_0000 because x86 has no nvpmodel status file
+#
+# The runtime image is built from the "runtime" target and contains only the
+# toolchain/dependencies. The MURAL repo is mounted from the host at runtime.
+#
+# The "mural-build" target is a temporary build image: it copies the local
+# repo from the build context, compiles the pcdet CUDA extensions and the
+# TensorRT plugin, and exposes the compiled .so files under
+# /opt/mural-prebuilt. docker/build_x86.sh extracts those into the host repo
+# and then builds the clean runtime image.
+FROM nvidia/cuda:13.2.1-cudnn-devel-ubuntu24.04 AS deps
 
-RUN /bin/bash -c 'cd; \
-        git clone https://github.com/CSL-KU/MURAL; \
-        git clone -b v0.4.11 https://github.com/FindDefinition/cumm.git; \
-        cd cumm; \
-	git apply ../MURAL/req_patches/cumm.patch; \
-        MAX_JOBS=$(nproc) CUMM_CUDA_ARCH_LIST=$CUDA_ARCH CUMM_DISABLE_JIT="1" python setup.py bdist_wheel; \
-        pip install dist/*'
+ARG CUDA_ARCH=8.6
+ARG MAX_JOBS=8
 
-RUN /bin/bash -c 'cd; \
-        git clone -b v2.3.6 https://github.com/traveller59/spconv.git; \
-        cd spconv; \
-        MAX_JOBS=$(nproc) CUMM_CUDA_ARCH_LIST=$CUDA_ARCH SPCONV_DISABLE_JIT="1" python setup.py bdist_wheel; \
-        pip install dist/*'
+ENV DEBIAN_FRONTEND=noninteractive
+ENV CUDA_HOME=/usr/local/cuda
+ENV PATH=${CUDA_HOME}/bin:${PATH}
+ENV LD_LIBRARY_PATH=${CUDA_HOME}/lib64:${LD_LIBRARY_PATH}
+ENV TORCH_CUDA_ARCH_LIST=${CUDA_ARCH}
+ENV CUMM_CUDA_ARCH_LIST=${CUDA_ARCH}
+ENV MAX_JOBS=${MAX_JOBS}
+ENV CXXFLAGS="-std=c++17"
+ENV NVCC_PREPEND_FLAGS="-std=c++17"
 
-RUN /bin/bash -c 'cd; \
-        git clone -b 2.1.2 https://github.com/rusty1s/pytorch_scatter.git; \
-        cd pytorch_scatter; \
-        CPATH=$CPATH:/usr/local/cuda/include TORCH_CUDA_ARCH_LIST=$CUDA_ARCH FORCE_CUDA=1 pip install --no-build-isolation -v .'
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        build-essential \
+        ca-certificates \
+        cmake \
+        curl \
+        git \
+        htop \
+        libffi-dev \
+        libgl1 \
+        libglib2.0-0 \
+        libjpeg-dev \
+        libopenblas-dev \
+        ninja-build \
+        pkg-config \
+        python3 \
+        python3-dev \
+        python3-pip \
+        python3-venv \
+        python3-opencv \
+        tmux \
+        tree \
+        vim \
+        wget \
+        zlib1g-dev \
+    && rm -rf /var/lib/apt/lists/*
 
-RUN /bin/bash -c 'cd; \
-	echo "export PCDET_PATH=/root/MURAL" >> ~/.bashrc; \
-        cd MURAL; \
-        MAX_JOBS=$(nproc) TORCH_CUDA_ARCH_LIST=$CUDA_ARCH python setup.py develop'
+# Use a venv so pip does not fight Ubuntu 24.04's externally-managed Python.
+# --system-site-packages lets the venv see apt's python3-opencv (and the
+# python3-libnvinfer bindings installed later).
+RUN python3 -m venv --system-site-packages /opt/venv
+ENV VIRTUAL_ENV=/opt/venv
+ENV PATH=/opt/venv/bin:${PATH}
 
-RUN /bin/bash -c 'cd; \
-	git clone -b release/8.6 https://github.com/NVIDIA/TensorRT.git'
+RUN python3 -m pip install --no-cache-dir --upgrade \
+        pip setuptools wheel packaging
 
-RUN /bin/bash -c 'cd; \
-	git clone -b anytime_lidar https://github.com/ahmedius2/nuscenes-devkit.git; \
-	cd nuscenes-devkit; \
-	pip install -r setup/requirements.txt; \
-	pip install motmetrics==1.1.3 pyquaternion; \
-	echo "export PYTHONPATH=\${PYTHONPATH}:\$HOME/nuscenes-devkit/python-sdk" >> ~/.bashrc; \
-	echo "export PATH=\${PATH}:/usr/src/tensorrt/bin" >> ~/.bashrc'
+# Keep NumPy on 1.x: Ubuntu's python3-opencv and MURAL's older code expect it.
+RUN printf '%s\n' 'numpy==1.26.4' 'scipy==1.14.1' > /tmp/constraints.txt
 
-RUN sed -i 's/from collections import OrderedDict, Iterable/from collections import OrderedDict\nfrom collections.abc import Iterable/' \
-	'/usr/local/lib/python3.10/dist-packages/motmetrics/metrics.py'
+RUN python3 -m pip install --no-cache-dir -c /tmp/constraints.txt numpy==1.26.4
 
-RUN echo 'export PMODE="pmode_0000"' >> ~/.bashrc
+# PyTorch for CUDA 13.2 (x86_64 wheels, same versions as the Jetson image).
+RUN python3 -m pip install --no-cache-dir \
+        -c /tmp/constraints.txt \
+        --extra-index-url https://download.pytorch.org/whl/cu132 \
+        torch==2.12.1+cu132 torchvision==0.27.1+cu132
+
+# Python-side dependencies. Do not pin pandas/scipy to the newest releases:
+# they require numpy>=2 while MURAL and Ubuntu's python3-opencv are kept on
+# numpy 1.26.4.
+RUN python3 -m pip install --no-cache-dir \
+        -c /tmp/constraints.txt \
+        alive-progress \
+        cachetools \
+        descartes \
+        easydict \
+        fire \
+        kornia \
+        matplotlib \
+        numba \
+        onnx \
+        onnxruntime \
+        pandas==2.2.3 \
+        motmetrics==1.4.0 \
+        xmltodict \
+        Pillow \
+        pyquaternion \
+        pyyaml \
+        scikit-image \
+        scikit-learn \
+        "scipy<1.15" \
+        Shapely \
+        tensorboardX \
+        tqdm
+
+# TensorRT 10.16.1 (CUDA 13.2) x86_64 packages, downloaded by build_x86.sh.
+# 10.16.1.11 is the newest TRT 10.16 build published for x86_64; the Jetson
+# repository currently carries 10.16.2.10. The .debs are ~5 GB, so bind-mount
+# the build context instead of COPYing it into an image layer.
+RUN --mount=type=bind,from=tensorrt-debs,target=/tmp/trt-debs \
+    apt-get update && \
+    apt-get install -y --no-install-recommends /tmp/trt-debs/*.deb && \
+    rm -rf /var/lib/apt/lists/* && \
+    python3 -c "import tensorrt; print('TensorRT', tensorrt.__version__)"
+
+# MURAL's plugin CMake file hardcodes /root/TensorRT. Point it at the apt
+# installation and add the TensorRT sample helpers it includes.
+COPY --from=tensorrt-samples /samples /root/TensorRT/samples
+COPY --from=tensorrt-samples /shared/utils /root/TensorRT/samples/common/utils
+RUN mkdir -p /root/TensorRT && \
+    ln -sfn /usr/include/x86_64-linux-gnu /root/TensorRT/include && \
+    ln -sfn /usr/lib/x86_64-linux-gnu /root/TensorRT/lib
+
+ENV LD_LIBRARY_PATH=/usr/lib/x86_64-linux-gnu:${LD_LIBRARY_PATH}
+ENV PATH=/usr/src/tensorrt/bin:${PATH}
+
+# Build tools needed by spconv/cumm/pytorch_scatter.
+RUN python3 -m pip install --no-cache-dir \
+        ccimport \
+        nvidia-arch \
+        pccm \
+        pybind11
+
+# cumm v0.9.1 already contains the bfloat16/is_convertible fixes and CUDA 13
+# C++17 support, so MURAL/req_patches/cumm.patch is not applied.
+RUN git clone --depth 1 --branch v0.9.1 \
+        https://github.com/rathaROG/cumm-gpu.git /root/cumm \
+    && cd /root/cumm \
+    && MAX_JOBS=${MAX_JOBS} \
+       CUMM_CUDA_ARCH_LIST=${CUDA_ARCH} \
+       CUMM_DISABLE_JIT=1 \
+       python3 setup.py bdist_wheel \
+    && python3 -m pip install --no-cache-dir dist/*.whl \
+    && rm -rf /root/cumm
+
+RUN git clone --depth 1 --branch v2.4.1 \
+        https://github.com/rathaROG/spconv-gpu.git /root/spconv \
+    && cd /root/spconv \
+    && MAX_JOBS=${MAX_JOBS} \
+       CUMM_CUDA_ARCH_LIST=${CUDA_ARCH} \
+       SPCONV_DISABLE_JIT=1 \
+       python3 setup.py bdist_wheel \
+    && python3 -m pip install --no-cache-dir dist/*.whl \
+    && rm -rf /root/spconv
+
+RUN git clone --depth 1 --branch 2.1.2 \
+        https://github.com/rusty1s/pytorch_scatter.git /root/pytorch_scatter \
+    && cd /root/pytorch_scatter \
+    && CPATH=${CPATH}:/usr/local/cuda/include \
+       TORCH_CUDA_ARCH_LIST=${CUDA_ARCH} \
+       FORCE_CUDA=1 \
+       MAX_JOBS=${MAX_JOBS} \
+       python3 -m pip install --no-cache-dir --no-build-isolation -v . \
+    && rm -rf /root/pytorch_scatter
+
+# nuScenes devkit fork required for MURAL's time-sliced nuScenes tables.
+RUN git clone --depth 1 --branch anytime_lidar \
+        https://github.com/ahmedius2/nuscenes-devkit.git /root/nuscenes-devkit
+
+# The anytime_lidar fork blanks the mini_train/mini_val lists. Restore them so
+# the default NUSC_SPLIT=mini workflow works.
+RUN python3 - <<'PY'
+from pathlib import Path
+
+p = Path('/root/nuscenes-devkit/python-sdk/nuscenes/utils/splits.py')
+text = p.read_text()
+text = text.replace(
+    "mini_train = []",
+    "mini_train = ['scene-0061', 'scene-0553', 'scene-0655', 'scene-0757', "
+    "'scene-0796', 'scene-1077', 'scene-1094', 'scene-1100']",
+)
+text = text.replace(
+    "mini_val = []",
+    "mini_val = ['scene-0103', 'scene-0916']",
+)
+p.write_text(text)
+PY
+
+ENV PCDET_PATH=/root/anytime/MURAL
+ENV PYTHONPATH=/root/anytime/MURAL:/root/nuscenes-devkit/python-sdk
+
+# PMODE selects TensorRT engines and calibration files. x86 hosts have no
+# nvpmodel status file, so use the same default directory the previous x86
+# image used. Override with `docker run -e PMODE=...`.
+ENV PMODE=pmode_0000
+
+# ---------------------------------------------------------------------------
+# Temporary build stage: copy the local repo, compile extensions, and stage
+# only the resulting .so files for extraction to the host.
+# ---------------------------------------------------------------------------
+FROM deps AS mural-build
+
+ARG CUDA_ARCH=8.6
+ARG MAX_JOBS=8
+
+WORKDIR /build/MURAL
+COPY . /build/MURAL
+
+RUN python3 setup.py build_ext --inplace
+
+RUN cmake -S pcdet/trt_plugins/slice_and_batch_nhwc \
+          -B /tmp/trt-plugin-build \
+          -DCUDA_ARCH=${CUDA_ARCH} \
+    && cmake --build /tmp/trt-plugin-build -j "${MAX_JOBS}"
+
+RUN mkdir -p /opt/mural-prebuilt && \
+    find pcdet -type f -name '*.so' -exec cp --parents {} /opt/mural-prebuilt/ \; && \
+    cp pcdet/version.py /opt/mural-prebuilt/pcdet/version.py && \
+    mkdir -p /opt/mural-prebuilt/pcdet/trt_plugins/slice_and_batch_nhwc/build && \
+    cp /tmp/trt-plugin-build/libslice_and_batch_lib.so \
+       /opt/mural-prebuilt/pcdet/trt_plugins/slice_and_batch_nhwc/build/
+
+# ---------------------------------------------------------------------------
+# Clean runtime image: dependencies only, no MURAL source or prebuilt files.
+# The host "anytime" folder is bind-mounted at /root/anytime at run time.
+# ---------------------------------------------------------------------------
+FROM deps AS runtime
+
+# Keep CUDA's PTX JIT cache on the mounted host tree so the container does not
+# recompile PyTorch kernels on every start.
+ENV CUDA_CACHE_PATH=/root/anytime/.cuda-cache
+ENV CUDA_CACHE_MAXSIZE=4294967296
+
+# The base CUDA image ships forward-compatibility libcuda shims under
+# /usr/local/cuda/compat. They are unnecessary when the host driver is at
+# least as new as the container CUDA version (CUDA 13.2 needs >= 580), and
+# they can shadow the host driver. Remove them.
+RUN rm -rf /usr/local/cuda/compat /usr/local/cuda-13.2/compat \
+           /usr/local/cuda/compat_orin /usr/local/cuda-13.2/compat_orin
+
+RUN mkdir -p /root/anytime && \
+    git config --global --add safe.directory /root/anytime && \
+    git config --global --add safe.directory /root/anytime/MURAL
+
+# Name inherited host GIDs (e.g. Jetson `debug`/`render`) that have no entry in
+# the image, so interactive bash does not print
+# "groups: cannot find name for group ID <gid>".
+COPY docker/mural_entrypoint.sh /usr/local/bin/mural_entrypoint.sh
+RUN chmod +x /usr/local/bin/mural_entrypoint.sh
+ENTRYPOINT ["/usr/local/bin/mural_entrypoint.sh"]
+
+WORKDIR /root/anytime
+CMD ["/bin/bash"]

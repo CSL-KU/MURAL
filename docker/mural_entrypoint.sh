@@ -18,4 +18,9 @@ if [ -w /etc/group ]; then
     done
 fi
 
-exec /opt/nvidia/nvidia_entrypoint.sh "$@"
+# The NVIDIA entrypoint is present in the nvidia/cuda base images. Fall back
+# to a plain exec so the image also works with a stripped-down base.
+if [ -x /opt/nvidia/nvidia_entrypoint.sh ]; then
+    exec /opt/nvidia/nvidia_entrypoint.sh "$@"
+fi
+exec "$@"

@@ -10,6 +10,8 @@ venv/
 *.so
 *.yaml
 *.sh
+!docker/*.sh
+!skills/**/*.sh
 *.pth
 *.pkl
 *.zip
