@@ -1,5 +1,7 @@
 from .detector3d_template import Detector3DTemplate
 from .mural_calibrator import  MURALCalibrator
+from .mural_plus import (MuralPlusCalib, MuralPlusDS, build_box,
+                           points_extent, suffix_to_dense_from_stage)
 from ..model_utils.tensorrt_utils.trtwrapper import TRTWrapper, create_trt_engine
 import torch
 import time
@@ -139,7 +141,48 @@ class MURAL(Detector3DTemplate):
         self.dense_conv_opt_on = ("DCO" in self.method_str)
         self.enable_forecasting_to_fut = ("FRC" in self.method_str) and self.ignore_dl_miss
         self.enable_forecasting = ("FRC" in self.method_str) and not self.ignore_dl_miss
+        # Eval switch: ``fork_forward_1tile`` returns a future that occasionally
+        # deadlocks on torch.jit.wait; the synchronous method is identical.
+        self.serial_forecast = int(os.environ.get('SERIAL_FORECAST', '0')) > 0
         self.wcet_scheduling = ("WS" in self.method_str)
+
+        # mural_plus: calibration-derived, per-resolution densification. When a
+        # calibration table is available, the WCET scheduler chooses both the
+        # resolution and the dense suffix for every sample.
+        self.mural_plus = None
+        self.mural_plus_ds = None
+        self._mp_last_pred_ms = None
+        self._mp_sched_ms = None
+        self._mp_sched_end_ms = None
+        self._mp_suffix = ()
+        self._mp_ready = False
+        self._mp_choices = []
+        self._mp_box = None
+        self._mp_dropped = 0
+        self._mp_drop_total = 0
+        self._mp_drop_events = 0
+        # Both arms load the same calibration file: MURAL uses the all-sparse
+        # config, mural_plus may pick a densification suffix. MURAL_PLUS only
+        # enables the suffix search, so the tail cost model is identical for
+        # both arms.
+        self.use_plus = int(os.environ.get('MURAL_PLUS', '0')) > 0
+        calib_path = (os.environ.get('MURAL_TAIL_CALIB')
+                      or os.environ.get('MURAL_PLUS_CALIB', ''))
+        if calib_path and os.path.isfile(calib_path):
+            self.mural_plus = MuralPlusCalib.load(calib_path)
+            candidate = MuralPlusDS.load(calib_path)
+            if candidate.has_tables():
+                self.mural_plus_ds = candidate
+            else:
+                print('mural_plus: calibration has no shape tables; densification off')
+            print(f'mural_plus: loaded {calib_path} '
+                  f'(densification {"on" if self.use_plus else "off"})')
+            print(self.mural_plus.describe(len(self.resolution_dividers)))
+            if self.use_plus:
+                for r, cs in self.mural_plus.spaces.items():
+                    print(f'mural_plus action space res{r}: {cs}')
+        else:
+            print(f'mural_plus: no calibration at {calib_path!r}; MURAL defaults')
 
         self.model_cfg.DENSE_HEAD.OPTIMIZE_ATTR_CONVS = self.dense_conv_opt_on
 
@@ -192,7 +235,16 @@ class MURAL(Detector3DTemplate):
         self.res_aware_1d_batch_norms, self.res_aware_2d_batch_norms = get_all_resawarebn(self)
         self.res_idx = 0
 
-        self.inf_stream = torch.cuda.Stream()
+        # Eval-only switch: running everything on one stream avoids a
+        # legacy-default-stream deadlock inside the scripted head's
+        # torch.jit.fork block (forked threads do not inherit this stream, so
+        # their D2H copies on the default stream wait on all streams while this
+        # stream waits on the default one). Numerically identical.
+        self.inf_stream = (
+            torch.cuda.default_stream()
+            if int(os.environ.get('SINGLE_STREAM', '0'))
+            else torch.cuda.Stream()
+        )
         self.optimization_done = [False] * self.num_res
         self.trt_outputs = [None] * self.num_res # Since output size of trt is fixed, use buffered
         self.fused_convs_trt = [None] * self.num_res
@@ -220,6 +272,12 @@ class MURAL(Detector3DTemplate):
         self.dense_head_scrpt = None
         self.inp_tensor_sizes = [np.ones(4, dtype=int)] * self.num_res
         self.dense_inp_slice_sz = 8 if self.dettype == 'PointPillarsCP' else 4
+        # One dynamic-shape engine for the whole post-backbone tail (B2D + head
+        # + topk), shared by every resolution. Built lazily on the first
+        # ``optimize`` call; TAIL_TRT_SINGLE=0 restores the per-resolution
+        # engines (development/AB only).
+        self.tail_trt = None
+        self.use_tail_trt_single = int(os.environ.get('TAIL_TRT_SINGLE', '1')) > 0
         self.calibrators = [MURALCalibrator(self, ri, self.mpc_script.num_slices[ri]) \
                 for ri in range(self.num_res)]
         self.bb3d_timing_data_sorted = [np.ones((1, self.num_res))] * self.num_res
@@ -255,7 +313,12 @@ class MURAL(Detector3DTemplate):
         else:
             self.traced_vfe = [None] * self.num_res
 
-        self.enable_tile_drop = ("TD" in self.method_str)
+        # Tile dropping is part of the shared protocol: both arms use the same
+        # rule and the same calibration table, so densification stays the only
+        # difference between them. TILE_DROP=0 disables it for an AB.
+        self.enable_tile_drop = ("TD" in self.method_str) or (
+            int(os.environ.get('TILE_DROP', '1')) > 0
+        )
 
     def forward(self, batch_dict):
         if self.training:
@@ -290,8 +353,180 @@ class MURAL(Detector3DTemplate):
                 self.x_minmax[i, 1] = self.mpc_script.num_slices[i] - 1
             x_minmax_calculated = False
 
+            sched_begin_ms = (time.time() - batch_dict['start_time_sec']) * 1000.0
+            gmax = int(self.backbone_3d.sparse_shape[0])
+            need_box = self.mural_plus_ds is not None or fixed_res_idx > -1
+
+            pc0 = all_counts = None
+            xy = None
+            if need_box:
+                pc0, all_counts = self.mpc_script(points[:, 1:3], 0)
+                # Per-resolution 32-pillar bins. ``get_xminmax_from_pc0`` returns
+                # bins of the res-0 coarse grid, which overrun the x_conv4 slice
+                # of coarser resolutions; ``get_minmax_inds`` scales by each
+                # resolution's pillar size.
+                if points.numel() == 0:
+                    xm = torch.empty((self.num_res, 2), dtype=torch.int)
+                    for ri in range(self.num_res):
+                        xm[ri, 0] = 0
+                        xm[ri, 1] = int(self.mpc_script.num_slices[ri]) - 1
+                    self.x_minmax = xm
+                else:
+                    self.x_minmax = self.mpc_script.get_minmax_inds(points[:, 1])
+                x_minmax_calculated = True
+                all_counts = all_counts.cpu()
+                xy = points[:, 1:3].detach().cpu().numpy()
+                extent = points_extent(xy)
+
+            chosen_box = None
+            self._mp_last_pred_ms = None
             if fixed_res_idx > -1:
                 pred_res_idx = fixed_res_idx
+                self._mp_suffix = tuple(
+                    int(s) for s in os.environ.get('FIXED_SUFFIX', '').split(',') if s
+                )
+            elif self.mural_plus_ds is not None:
+                # Per-sample scheduling: MURAL's VFE + sparse-stage predictions
+                # plus the measured merge/dense-stage and tail terms.
+                elapsed_ms = (time.time() - batch_dict['start_time_sec']) * 1000.0
+                npts = points.size(0)
+                allow_dense = self.use_plus
+                deadline_ms = batch_dict['deadline_sec'] * 1000.0
+                # Densification-aware minimum: a resolution is considered when
+                # *any* allowed config has been observed to fit, so plus can
+                # legitimately start finer than MURAL's sparse-only minimum.
+                mins = [
+                    self.mural_plus.min_e2e(i, allow_dense)
+                    for i in range(self.num_res)
+                ]
+                if all(m is not None for m in mins):
+                    keep = [i for i, m in enumerate(mins) if m <= deadline_ms]
+                    first_res_idx = (
+                        self.num_res - 1 if len(keep) <= 1 else keep[0]
+                    )
+                elif self.e2e_min_times_ms is not None:
+                    keep = self.e2e_min_times_ms <= deadline_ms
+                    idxs = torch.where(keep)[0]
+                    first_res_idx = (
+                        self.num_res - 1 if idxs.numel() <= 1 else int(idxs[0])
+                    )
+                else:
+                    first_res_idx = 0
+                pred_res_idx = None
+                self._mp_suffix = ()
+                for i in range(first_res_idx, self.num_res):
+                    # remaining time at decision time, as MURAL does
+                    time_left = (
+                        batch_dict['abs_deadline_sec'] - time.time()
+                    ) * 1000.0
+                    cal = self.calibrators[i]
+                    counts = all_counts[i].numpy()
+                    vfe_ms = float(cal.quadratic_time_pred(
+                        npts, cal.vfe_time_reg_coeffs,
+                        cal.vfe_time_reg_intercepts, cal.num_points_normalizer,
+                    )[0])
+                    sp_stage = cal.quadratic_time_pred(
+                        counts, cal.bb3d_time_reg_coeffs,
+                        cal.bb3d_time_reg_intercepts, cal.num_voxels_normalizer,
+                    )
+                    grid = int(gmax / float(self.resolution_dividers[i]))
+                    b0, b1 = self._mp_tail_bins(i)
+                    box = build_box(extent, self.all_pc_ranges[i], grid, b0, b1)
+                    got = self.mural_plus_ds.choose(
+                        i, vfe_ms, sp_stage, box,
+                        self.mural_plus.candidates(i), time_left, allow_dense,
+                    )
+                    if got is not None:
+                        pred_res_idx = i
+                        self._mp_suffix, self._mp_last_pred_ms = got
+                        chosen_box = box
+                        break
+                if pred_res_idx is None:
+                    # best effort: coarsest resolution, cheapest config
+                    pred_res_idx = self.num_res - 1
+                    cal = self.calibrators[pred_res_idx]
+                    counts = all_counts[pred_res_idx].numpy()
+                    vfe_ms = float(cal.quadratic_time_pred(
+                        npts, cal.vfe_time_reg_coeffs,
+                        cal.vfe_time_reg_intercepts, cal.num_points_normalizer,
+                    )[0])
+                    sp_stage = cal.quadratic_time_pred(
+                        counts, cal.bb3d_time_reg_coeffs,
+                        cal.bb3d_time_reg_intercepts, cal.num_voxels_normalizer,
+                    )
+                    grid = int(gmax / float(self.resolution_dividers[pred_res_idx]))
+                    b0, b1 = self._mp_tail_bins(pred_res_idx)
+                    box = build_box(extent, self.all_pc_ranges[pred_res_idx], grid, b0, b1)
+                    got = self.mural_plus_ds.cheapest(
+                        pred_res_idx, vfe_ms, sp_stage, box,
+                        self.mural_plus.candidates(pred_res_idx), allow_dense,
+                    )
+                    self._mp_suffix = got[0] if got is not None else ()
+                    chosen_box = box
+                if not self.is_calibrating():
+                    self._mp_choices.append({
+                        'token': batch_dict['metadata'][0]['token'],
+                        'res_idx': int(pred_res_idx),
+                        'suffix': list(self._mp_suffix),
+                        'pred_ms': (float(self._mp_last_pred_ms)
+                                    if self._mp_last_pred_ms is not None
+                                    else float('nan')),
+                        'deadline_ms': float(batch_dict['deadline_sec'] * 1000.0),
+                        'elapsed_ms': float(elapsed_ms),
+                    })
+                    self._eval_dict['mural_plus'] = self._mp_choices
+                n = len(self._mp_choices)
+                if not self.is_calibrating() and (n <= 5 or n % 500 == 0):
+                    c = self._mp_choices[-1]
+                    print(f"mural_plus[{n}] res={c['res_idx']} suffix={c['suffix']} "
+                          f"pred={c['pred_ms']:.1f}ms dl={c['deadline_ms']:.1f}ms "
+                          f"elapsed={c['elapsed_ms']:.1f}ms")
+
+            # Fix the box once for the chosen config. Execution uses this exact
+            # box, so the predicted shape is the executed shape.
+            if need_box and chosen_box is None:
+                grid = int(gmax / float(self.resolution_dividers[pred_res_idx]))
+                b0, b1 = self._mp_tail_bins(pred_res_idx)
+                chosen_box = build_box(
+                    extent, self.all_pc_ranges[pred_res_idx], grid, b0, b1
+                )
+            if chosen_box is not None:
+                self._mp_box = chosen_box
+                self._mp_dropped = 0
+                self.x_minmax[pred_res_idx, 0] = chosen_box.bin_x0
+                self.x_minmax[pred_res_idx, 1] = chosen_box.bin_x1
+                batch_dict['dense_crop'] = (
+                    chosen_box.crop(self._mp_suffix[0]) if self._mp_suffix else None
+                )
+                if int(os.environ.get('MP_DEBUG', '0')) > 0:
+                    print(f"[MPDBG] sched res={pred_res_idx} suffix={self._mp_suffix} "
+                          f"box=({chosen_box.x0},{chosen_box.x1},"
+                          f"{chosen_box.y0},{chosen_box.y1}) grid={chosen_box.grid} "
+                          f"crop={batch_dict['dense_crop']} bins="
+                          f"({chosen_box.bin_x0},{chosen_box.bin_x1}) "
+                          f"resdiv={self.resolution_dividers[pred_res_idx]}", flush=True)
+                batch_dict['dense_crop_clip'] = False
+                batch_dict['_mp_tile_drop'] = self._mp_tile_drop
+                # Fixed-resolution runs are used to calibrate the unmodelled
+                # plumbing term: produce the same prediction the scheduler
+                # would, without the glue constant.
+                if (self.mural_plus_ds is not None and all_counts is not None
+                        and not self.is_calibrating()):
+                    cal = self.calibrators[self.res_idx]
+                    counts = all_counts[self.res_idx].numpy()
+                    vfe_ms = float(cal.quadratic_time_pred(
+                        points.size(0), cal.vfe_time_reg_coeffs,
+                        cal.vfe_time_reg_intercepts, cal.num_points_normalizer,
+                    )[0])
+                    sp_stage = cal.quadratic_time_pred(
+                        counts, cal.bb3d_time_reg_coeffs,
+                        cal.bb3d_time_reg_intercepts, cal.num_voxels_normalizer,
+                    )
+                    self._mp_last_pred_ms = self.mural_plus_ds.predict(
+                        self.res_idx, self._mp_suffix, vfe_ms, sp_stage,
+                        chosen_box,
+                    )
+
             elif self.deadline_based_selection:
                 conf_found = False
                 abs_dl_sec = batch_dict['abs_deadline_sec']
@@ -303,6 +538,7 @@ class MURAL(Detector3DTemplate):
                         pred_latency = self.calibrators[i].get_e2e_wcet_ms() - time_passed
                         if pred_latency < time_left:
                             pred_res_idx = i
+                            self._mp_last_pred_ms = float(pred_latency)
                             conf_found = True
                             break
                 else: # dynamic scheduling (DS)
@@ -368,12 +604,14 @@ class MURAL(Detector3DTemplate):
                             if self.simulate_exec_time:
                                 if pred_latency < batch_dict['deadline_sec'] * 1000:
                                     pred_res_idx = i
+                                    self._mp_last_pred_ms = float(pred_latency)
                                     conf_found = True
                                     break
                             else:
                                 time_left = (abs_dl_sec - time.time()) * 1000
                                 if pred_latency < time_left:
                                     pred_res_idx = i
+                                    self._mp_last_pred_ms = float(pred_latency)
                                     conf_found = True
                                     break
 
@@ -430,8 +668,15 @@ class MURAL(Detector3DTemplate):
                     pred_res_idx = 2 # random forest was trained with its input
             else:
                 pred_res_idx = self.num_res - 1
+            self._mp_sched_end_ms = (time.time() - batch_dict['start_time_sec']) * 1000.0
+            self._mp_sched_ms = self._mp_sched_end_ms - sched_begin_ms
             if not self.is_calibrating():
                 self.res_idx = pred_res_idx
+            # Always apply the chosen merge point: () maps to 0 (all sparse),
+            # which is also what the fixed-resolution calibration runs need.
+            self.backbone_3d.dense_from_stage = suffix_to_dense_from_stage(
+                self._mp_suffix
+            )
 
             if self.dense_conv_opt_on and not x_minmax_calculated:
                 self.x_minmax = self.mpc_script.get_minmax_inds(points[:, 1])
@@ -442,6 +687,7 @@ class MURAL(Detector3DTemplate):
 
             resdiv = self.resolution_dividers[self.res_idx]
             batch_dict['resolution_divider'] = resdiv
+            batch_dict['resolution_idx'] = self.res_idx
 
             set_bn_resolution(self.res_aware_1d_batch_norms, self.res_idx)
             if self.fused_convs_trt[self.res_idx] is None:
@@ -500,28 +746,23 @@ class MURAL(Detector3DTemplate):
             self.measure_time_start('DenseOps')
             forecasted_dets = self.do_forecast(batch_dict)
             if self.dense_conv_opt_on:
-                if self.enable_tile_drop:
-                    # - there could have been a misprediction of bb3d timing
-                    # to mitigate this, dropping tile can be necessary to meet the deadline
-                    # - first, check if we can meet the deadline with the current input sz
-                    time_left_ms = (batch_dict['abs_deadline_sec'] - time.time()) * 1000
-                    num_slices = xmax - xmin + 1
-                    time_needed_ms = sum(self.calibrators[self.res_idx].pred_post_bb3d_ms(num_slices))
-                    slices_to_drop = 0
-                    while time_needed_ms > time_left_ms and num_slices - 1 > slices_to_drop:
-                            slices_to_drop += 1
-                            time_needed_ms = sum(self.calibrators[self.res_idx].pred_post_bb3d_ms( \
-                                    num_slices-slices_to_drop))
-                    #we will drop slices_to_drop tiles equally from xmin and xmax
-                    # Calculate the new xmin and xmax after dropping tiles equally from both ends
-                    drop_left = slices_to_drop // 2
-                    drop_right = slices_to_drop - drop_left
-                    if not self.is_calibrating():
-                        xmin += drop_left
-                        xmax -= drop_right
-                        batch_dict['tensor_slice_inds'] = (xmin, xmax)
-                        # print('Tiles dropped:', drop_left, 'and', drop_right, 'from', num_slices)
-
+                # The all-sparse case has no merge point inside the backbone, so
+                # its tile drop happens here; densified cases already ran it just
+                # before the merge (see PillarRes18BackBone8x._run_tile_drop).
+                if not self._mp_suffix:
+                    self._mp_tile_drop(batch_dict)
+                xmin, xmax = batch_dict['tensor_slice_inds']
+                width = conv_inp.shape[-1]
+                if (xmin < 0 or xmax < xmin
+                        or (int(xmax) + 1) * self.dense_inp_slice_sz > width):
+                    box = getattr(self, '_mp_box', None)
+                    print(f"SLICE fallback res={self.res_idx} xmin={xmin} "
+                          f"xmax={xmax} xm={self.x_minmax.tolist()} "
+                          f"box={(box.bin_x0, box.bin_x1) if box else None} "
+                          f"dropped={getattr(self, '_mp_dropped', None)}", flush=True)
+                    xmin = 0
+                    xmax = int(self.mpc_script.num_slices[self.res_idx]) - 1
+                    batch_dict['tensor_slice_inds'] = (xmin, xmax)
                 lim1 = xmin*self.dense_inp_slice_sz
                 lim2 = (xmax+1)*self.dense_inp_slice_sz
                 conv_inp = conv_inp[..., lim1:lim2].contiguous()
@@ -540,7 +781,8 @@ class MURAL(Detector3DTemplate):
                     topk_out[-1] += lim1
 
             if forecasted_dets is not None and self.enable_forecasting:
-                forecasted_dets = torch.jit.wait(forecasted_dets)
+                if not self.serial_forecast:
+                    forecasted_dets = torch.jit.wait(forecasted_dets)
                 if len(forecasted_dets) != self.dense_head.num_det_heads:
                     forecasted_dets = None # NOTE this appears to be a bug
             batch_dict['final_box_dicts'] = self.dense_head_scrpt.forward_genbox(
@@ -580,16 +822,105 @@ class MURAL(Detector3DTemplate):
             cur_pose = self.token_to_pose[cur_token]
             cur_ts = self.token_to_ts[cur_token] - self.scene_init_ts
 
-            # NOTE beware that that is returned here is a future object !
-            forecasted_dets = self.forecaster.fork_forward_1tile(last_pred_dict,
-                    last_pose, last_ts, cur_pose, cur_ts)
+            if self.serial_forecast:
+                forecasted_dets = self.forecaster.forward_1tile(last_pred_dict,
+                        last_pose, last_ts, cur_pose, cur_ts)
+            else:
+                # NOTE beware that that is returned here is a future object !
+                forecasted_dets = self.forecaster.fork_forward_1tile(last_pred_dict,
+                        last_pose, last_ts, cur_pose, cur_ts)
 
         return forecasted_dets
+
+    def _mp_tail_bins(self, res: int):
+        """x bins for the tail slice, with a full-range fallback.
+
+        ``get_xminmax_from_pc0`` returns -1 for a resolution row with no
+        occupied bin (possible on empty/near-empty frames); slicing on that
+        would hand the tail a zero-width tensor.
+        """
+        b0 = int(self.x_minmax[res, 0])
+        b1 = int(self.x_minmax[res, 1])
+        if b0 < 0 or b1 < b0:
+            b0, b1 = 0, int(self.mpc_script.num_slices[res]) - 1
+        return b0, b1
+
+    def _mp_tile_drop(self, batch_dict):
+        """Drop as few x bins as needed to meet the deadline (MURAL's rule).
+
+        Runs at the merge point: after the sparse prefix for densified cases,
+        after the whole sparse backbone for the all-sparse case. Uses the actual
+        remaining time, so it absorbs VFE/sparse-conv mispredictions. The case
+        is never revised and the box is not recomputed from data; only the x
+        extent shrinks.
+        """
+        if self.mural_plus_ds is None or not self.enable_tile_drop:
+            return
+        if self.is_calibrating() or int(os.environ.get('FIXED_RES_IDX', -1)) > -1:
+            return
+        box = getattr(self, '_mp_box', None)
+        if box is None:
+            return
+        res = self.res_idx
+        suffix = self._mp_suffix
+        time_left = (batch_dict['abs_deadline_sec'] - time.time()) * 1000.0
+
+        def cost(b):
+            return (self.mural_plus_ds.suffix_cost(suffix, b)
+                    + self.mural_plus_ds.tail_cost(res, b))
+
+        if cost(box) <= time_left:
+            return
+        n = box.bin_x1 - box.bin_x0 + 1
+        chosen = None
+        for d in range(1, n):
+            dl = d // 2
+            b = box.with_x_bins(box.bin_x0 + dl, box.bin_x1 - (d - dl))
+            if cost(b) <= time_left:
+                chosen = b
+                break
+        if chosen is None:
+            mid = box.bin_x0 + (n - 1) // 2
+            chosen = box.with_x_bins(mid, mid)
+        self._mp_box = chosen
+        self._mp_dropped = n - (chosen.bin_x1 - chosen.bin_x0 + 1)
+        if self._mp_dropped:
+            self._mp_drop_total += self._mp_dropped
+            self._mp_drop_events += 1
+        self.x_minmax[res, 0] = chosen.bin_x0
+        self.x_minmax[res, 1] = chosen.bin_x1
+        # tensor_slice_inds is in 32-pillar *bins*; the dense limits are
+        # derived from it below (lim = bin * dense_inp_slice_sz).
+        batch_dict['tensor_slice_inds'] = (chosen.bin_x0, chosen.bin_x1)
+        batch_dict['dense_crop'] = chosen.crop(suffix[0]) if suffix else None
+        batch_dict['dense_crop_clip'] = self._mp_dropped > 0
+
+    def post_eval(self):
+        """Summarise mural_plus decisions at the end of an evaluation."""
+        if self.mural_plus is None or not self._mp_choices:
+            return
+        from collections import Counter
+
+        cnt = Counter(
+            "res{}:{}".format(
+                c["res_idx"],
+                "sparse" if not c["suffix"] else "+".join(str(s) for s in c["suffix"]),
+            )
+            for c in self._mp_choices
+        )
+        print("mural_plus resolutions:", dict(sorted(cnt.items())))
+        pred = sum(c["pred_ms"] for c in self._mp_choices if c["pred_ms"] == c["pred_ms"])
+        print(f"mural_plus frames: {len(self._mp_choices)}, "
+              f"mean predicted exec: {pred / max(1, len(self._mp_choices)):.1f} ms")
+        print(f"mural_plus tile drops: {getattr(self, '_mp_drop_total', 0)} bins")
 
     # takes already sliced input
     def forward_eval_dense(self, conv_inp):
         if self.dense_conv_opt_on:
-            if self.fused_convs_trt[self.res_idx] is not None:
+            if self.tail_trt is not None:
+                out_dict = self.tail_trt(conv_inp, self.res_idx)
+                pred_dicts, topk_outputs = self.convert_trt_outputs(out_dict)
+            elif self.fused_convs_trt[self.res_idx] is not None:
                 self.trt_outputs[self.res_idx] = self.fused_convs_trt[self.res_idx](
                         {'conv_inp': conv_inp}, self.trt_outputs[self.res_idx])
                 pred_dicts, topk_outputs = self.convert_trt_outputs(self.trt_outputs[self.res_idx])
@@ -645,6 +976,29 @@ class MURAL(Detector3DTemplate):
 
         opt = ("_opt"  if self.dense_conv_opt_on else "")
         grid_sz = fwd_data.size(2)
+
+        # One engine for every resolution: dynamic H/W and res-aware BN inputs.
+        # The per-resolution path below stays for TAIL_TRT_SINGLE=0 (AB only).
+        if self.dense_conv_opt_on and self.use_tail_trt_single:
+            if self.tail_trt is None:
+                from ..backbones_3d.tail_trt import TailTRT
+
+                engine_dir = os.environ.get("TAIL_TRT_DIR") or os.path.abspath(
+                    os.path.join(os.path.dirname(__file__), "../../../trt_engines")
+                )
+                self.tail_trt = TailTRT(
+                    self.opt_dense_convs,
+                    self.opt_outp_names,
+                    cin=int(self.backbone_3d.backbone_channels["x_conv4"]),
+                    max_grid=int(self.backbone_3d.sparse_shape[0]),
+                    engine_dir=engine_dir,
+                    tag=os.getenv("PMODE", "UNKNOWN_POWER_MODE"),
+                    num_obj=int(getattr(self.dense_head, "max_obj_per_sample", 192)),
+                )
+                print(self.tail_trt.describe())
+            self.optimization_done[self.res_idx] = True
+            return
+
         onnx_path = self.model_cfg.ONNX_PATH + opt + f'_H{grid_sz}.onnx'
         if not os.path.exists(onnx_path):
             dynamic_axes = {

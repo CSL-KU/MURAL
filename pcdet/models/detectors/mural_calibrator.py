@@ -280,9 +280,11 @@ class MURALCalibrator():
         if self.maptobev_exits:
             self.maptobev_wcet_ms = np.percentile(self.calib_data_dict['maptobev_times_ms'], 90)
 
-        if 'e2e_times_ms' in self.calib_data_dict:
-            self.e2e_times_ms_arr = np.array(self.calib_data_dict['e2e_times_ms'])
-            print('End to end execution time stats (ms):')
+        e2e_key = ('e2e_canonical_ms' if 'e2e_canonical_ms' in self.calib_data_dict
+                   else 'e2e_times_ms')
+        if e2e_key in self.calib_data_dict and len(self.calib_data_dict[e2e_key]) > 0:
+            self.e2e_times_ms_arr = np.array(self.calib_data_dict[e2e_key])
+            print(f'End to end execution time stats (ms, {e2e_key}):')
             min_, mean_, perc1_, perc5_, perc95_, perc99_, max_ = get_stats(self.e2e_times_ms_arr)
             self.e2e_wcet_ms = perc99_
             self.e2e_min_ms = min_
@@ -316,17 +318,26 @@ class MURALCalibrator():
         sample_idx, tile_num = 0, 1
         time_begin = time.time()
         pc_xwidth = pc_range[3] - pc_range[0]
+        canonical_e2e_ms = []
         while sample_idx < num_samples:
             if sample_idx % 10 == 0 and sample_idx > 0:
                 elapsed_sec = round(time.time() - time_begin, 2)
                 print(f'Processing samples {sample_idx-10}-{sample_idx} took {elapsed_sec} seconds.')
                 time_begin = time.time()
 
-            self.repeat_points = sample_idx % 4
-
-            # Enforce different point clound ranges to hit different input sizes
-            squeeze_amount_meters = sample_idx % int(pc_xwidth*0.5)
-            self.model.calib_pc_range[3] = pc_range[3] - squeeze_amount_meters
+            # Four out of four samples alternate: one canonical (raw, full range)
+            # and three augmented (squeezed range / repeated points) for the
+            # regression fits. Only canonical frames define the scheduling
+            # bounds (e2e min / wcet), because squeezed or duplicated inputs are
+            # not representative of deployment frames.
+            canonical = (sample_idx % 4 == 0)
+            if canonical:
+                self.repeat_points = 1
+                self.model.calib_pc_range[3] = float(pc_range[3])
+            else:
+                self.repeat_points = sample_idx % 4
+                squeeze_amount_meters = sample_idx % int(pc_xwidth*0.5)
+                self.model.calib_pc_range[3] = float(pc_range[3]) - squeeze_amount_meters
 
             self.model([sample_idx])
 
@@ -364,6 +375,8 @@ class MURALCalibrator():
             postprocess_ms_arr[sample_idx] = postp_ms + genbox_ms
 
             e2e_ms_arr[sample_idx] = self.model._time_dict['End-to-end'][-1]
+            if canonical:
+                canonical_e2e_ms.append(float(e2e_ms_arr[sample_idx]))
 
             sample_idx += 1
             if sample_idx % 100 == 0:
@@ -391,6 +404,7 @@ class MURALCalibrator():
                         torch.cuda.synchronize()
                         dense_ops_ms_dict[str(target_width)].append(cevents[0].elapsed_time(cevents[1]))
 
+        self.model.calib_pc_range[3] = float(pc_range[3])
         self.model._default_deadline_sec = deadline_backup
         gc.enable()
 
@@ -400,7 +414,8 @@ class MURALCalibrator():
                 "vfe_times_ms" : vfe_ms_arr.tolist(),
                 "dense_ops_ms_dict" : dense_ops_ms_dict,
                 "postprocess_times_ms": postprocess_ms_arr.tolist(),
-                "e2e_times_ms": e2e_ms_arr.tolist()
+                "e2e_times_ms": e2e_ms_arr.tolist(),
+                "e2e_canonical_ms": canonical_e2e_ms
         }
 
         if self.bb3d_exist:

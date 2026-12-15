@@ -148,7 +148,7 @@ MODEL:
 
     ONNX_PATH: deploy_files/onnx_files/mural_p0100_0128_0200
     DEADLINE_SEC: 10.0
-    METHOD: 6
+    METHOD: 7
 
 OPTIMIZATION:
     BATCH_SIZE_PER_GPU: 4

@@ -1,4 +1,5 @@
 import copy
+import os
 import torch
 import torch.nn as nn
 from torch.nn.init import kaiming_normal_
@@ -10,6 +11,12 @@ from typing import Dict, List, Tuple, Optional, Final
 from functools import partial
 from pcdet.ops.norm_funcs.res_aware_bnorm import ResAwareBatchNorm2d
 from pcdet.ops.norm_funcs.fn_instance_norm import FnInstanceNorm
+
+# Eval switch: the per-head ``torch.jit.fork`` tasks race with the CUDA
+# allocator when several threads issue D2H copies (observed as a futex deadlock
+# after a variable number of frames). Running the heads serially is numerically
+# identical and deterministic.
+SERIAL_GENBOX: Final[bool] = int(os.environ.get('SERIAL_GENBOX', '0')) > 0
 
 class SeparateHead(nn.Module):
     vel_conv_available : Final[bool]
@@ -119,10 +126,12 @@ class CenterHeadInf(nn.Module):
     det_dict_copy : Dict[str,torch.Tensor]
     iou_rectifier : torch.Tensor
     post_center_limit_range : torch.Tensor
+    serial_genbox : bool
 
     def __init__(self, model_cfg, input_channels, num_class, class_names, grid_size, point_cloud_range, voxel_size,
                  predict_boxes_when_training=False):
         super().__init__()
+        self.serial_genbox = SERIAL_GENBOX
         assert not predict_boxes_when_training
         self.model_cfg = model_cfg
         self.num_class = num_class
@@ -320,18 +329,28 @@ class CenterHeadInf(nn.Module):
 
         futs : List[torch.jit.Future[Dict[str,torch.Tensor]]] = []
         torch.cuda.synchronize()
-        for idx, pred_dict in enumerate(pred_dicts):  # num det heads
-            cls_mapping = self.class_id_mapping_each_head[idx]
-            final_dict_fut = torch.jit.fork(self.generate_predicted_boxes_single_head,
-                    cls_mapping, pred_dict, topk_outputs[idx],
-                    forecasted_dets[idx] if forecasted_dets is not None else None)
-            futs.append(final_dict_fut)
+        if self.serial_genbox:
+            for idx, pred_dict in enumerate(pred_dicts):  # num det heads
+                cls_mapping = self.class_id_mapping_each_head[idx]
+                final_dict = self.generate_predicted_boxes_single_head(
+                        cls_mapping, pred_dict, topk_outputs[idx],
+                        forecasted_dets[idx] if forecasted_dets is not None else None)
+                ret_dict[0]['pred_boxes'].append(final_dict['pred_boxes'])
+                ret_dict[0]['pred_scores'].append(final_dict['pred_scores'])
+                ret_dict[0]['pred_labels'].append(final_dict['pred_labels'])
+        else:
+            for idx, pred_dict in enumerate(pred_dicts):  # num det heads
+                cls_mapping = self.class_id_mapping_each_head[idx]
+                final_dict_fut = torch.jit.fork(self.generate_predicted_boxes_single_head,
+                        cls_mapping, pred_dict, topk_outputs[idx],
+                        forecasted_dets[idx] if forecasted_dets is not None else None)
+                futs.append(final_dict_fut)
 
-        for final_dict_fut in futs:
-            final_dict = torch.jit.wait(final_dict_fut)
-            ret_dict[0]['pred_boxes'].append(final_dict['pred_boxes'])
-            ret_dict[0]['pred_scores'].append(final_dict['pred_scores'])
-            ret_dict[0]['pred_labels'].append(final_dict['pred_labels'])
+            for final_dict_fut in futs:
+                final_dict = torch.jit.wait(final_dict_fut)
+                ret_dict[0]['pred_boxes'].append(final_dict['pred_boxes'])
+                ret_dict[0]['pred_scores'].append(final_dict['pred_scores'])
+                ret_dict[0]['pred_labels'].append(final_dict['pred_labels'])
 
         final_ret_dict : List[Dict[str,torch.Tensor]] = []
         for k in range(batch_size):

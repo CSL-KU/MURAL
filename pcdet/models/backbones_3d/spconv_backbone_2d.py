@@ -1,5 +1,7 @@
 from functools import partial
 
+import os
+
 import torch.nn as nn
 import torch
 
@@ -296,6 +298,126 @@ class PillarRes18BackBone8x(nn.Module):
         # Grouped with respect to having same input size
         self.num_layer_groups = 4
 
+        # Dense emulation of the last sparse stages (0 = disabled). With
+        # DENSE_FROM_STAGE=3, conv3 and conv4 run as TRT dense convolutions on
+        # the bounding box of the active pillars and the result is written as a
+        # full-grid dense tensor, exactly like the sparse path's ``.dense()``.
+        self.dense_from_stage = int(os.environ.get('DENSE_FROM_STAGE', '0') or 0)
+        self.dense_trt_dir = os.environ.get(
+            'DENSE_TRT_DIR',
+            os.path.abspath(os.path.join(os.path.dirname(__file__), '../../../trt_engines')),
+        )
+        self._dense_trt = None
+
+    def prepare_dense_stages(self, engine_dir=None):
+        """Build/load the dense TRT stage engines (no-op when disabled).
+
+        Stages are added on demand, so changing ``dense_from_stage`` at runtime
+        (e.g. mix4 vs mix34 in a benchmark) loads only what is missing.
+        """
+        if not self.dense_from_stage:
+            return self._dense_trt
+        from .dense_trt import make_dense_trt_stages
+
+        gmax = int(self.sparse_shape[0])
+        need = {
+            k: gmax >> max(0, k - 1)
+            for k in range(self.dense_from_stage - 1, 4)
+        }
+        if self._dense_trt is None:
+            self._dense_trt = {}
+        missing = {k: v for k, v in need.items() if k not in self._dense_trt}
+        if missing:
+            self._dense_trt.update(
+                make_dense_trt_stages(self, engine_dir or self.dense_trt_dir, missing)
+            )
+        return self._dense_trt
+
+    @staticmethod
+    def _run_tile_drop(batch_dict):
+        """Apply the detector's plus tile-drop decision, if one is installed.
+
+        Called at the merge point (after the sparse prefix, before densify), so
+        a deadline misprediction can still shrink the dense work.
+        """
+        fn = batch_dict.get('_mp_tile_drop')
+        if fn is not None:
+            fn(batch_dict)
+
+    def dense_tail(self, x_in, res_div, res_idx, num_voxels=None, crop=None,
+                   clip=False):
+        """Run the last ``dense_from_stage..4`` stages densely.
+
+        ``x_in`` is the sparse output of the stage before the first dense one
+        (conv2 for DENSE_FROM_STAGE=3, conv3 for =4). Returns the full-grid
+        ``x_conv4`` tensor, identical to the sparse path's ``.dense()``.
+
+        ``crop`` is the scheduler-fixed ``(y0, x0, h, w)`` at this entry lattice;
+        using it keeps the executed shape equal to the predicted one.
+        """
+        from .dense_emulate import densify
+        from .dense_trt import MIN_HW, collect_bn_params
+
+        dense_stages = self.prepare_dense_stages()
+        grid = int(self.sparse_shape[0] / res_div)
+        first = self.dense_from_stage - 1
+        n_stages = 4 - first
+
+        if x_in.features.shape[0] == 0:
+            if num_voxels is not None:
+                num_voxels.extend([0] * n_stages)
+            return torch.zeros(
+                (1, self.backbone_channels['x_conv4'], grid >> 3, grid >> 3),
+                device=x_in.features.device, dtype=x_in.features.dtype,
+            )
+        # Each chained strided stage needs one more cell of halo than the
+        # previous one: k strided stages need origin % 2**k == 0 (otherwise the
+        # stride-2 windows are off by one) and 2**k cells of padding (otherwise
+        # the last stage loses the output row/column just past the bbox).
+        stride_pad = 2 ** n_stages
+
+        if crop is not None and int(os.environ.get('MP_DEBUG', '0')) > 0:
+            _ys = x_in.indices[:, 1]
+            _xs = x_in.indices[:, 2]
+            print(f"[MPDBG] res={res_idx} dfs={self.dense_from_stage} grid={grid} "
+                  f"resdiv={res_div} crop={tuple(int(v) for v in crop)} "
+                  f"y=[{int(_ys.min())},{int(_ys.max())}] "
+                  f"x=[{int(_xs.min())},{int(_xs.max())}] n={int(_ys.numel())} "
+                  f"lattice={grid >> max(0, first - 1)}", flush=True)
+
+        # input of stage ``first`` lives on the ``grid >> (first - 1)`` lattice
+        if crop is not None:
+            dense, mask, origin = densify(
+                x_in.features, x_in.indices, grid >> max(0, first - 1),
+                box=crop, clip=clip,
+            )
+        else:
+            dense, mask, origin = densify(
+                x_in.features, x_in.indices, grid >> max(0, first - 1),
+                pad=stride_pad, align=stride_pad, round_to=8,
+            )
+        for stage_idx in range(first, 4):
+            h, w = dense.shape[2], dense.shape[3]
+            if h < MIN_HW or w < MIN_HW:
+                import torch.nn.functional as F
+
+                pad = (0, max(0, MIN_HW - w), 0, max(0, MIN_HW - h))
+                dense = F.pad(dense, pad)
+                mask = F.pad(mask, pad)
+            params = collect_bn_params(self, stage_idx, res_idx)
+            dense, mask = dense_stages[stage_idx](dense, mask, params)
+            origin = (origin[0] // 2, origin[1] // 2)
+            if num_voxels is not None:
+                num_voxels.append(int(mask.sum()))
+
+        out = torch.zeros(
+            (1, dense.shape[1], grid >> 3, grid >> 3),
+            device=dense.device, dtype=dense.dtype,
+        )
+        h, w = dense.shape[2], dense.shape[3]
+        out[:, :, origin[0]:origin[0] + h, origin[1]:origin[1] + w] = dense
+        return out
+
     def get_inds_dividers(self, tile_size_voxels):
         # numbers here are determined with respect to strides
         return [tile_size_voxels / float(s) for s in (2,4,8)]
@@ -339,66 +461,123 @@ class PillarRes18BackBone8x(nn.Module):
         #x_conv3 = self.conv3(x_conv2)
         #x_conv4 = self.conv4(x_conv3)
 
+        # A dense suffix is described by its first stage (0-based): 0..3 means
+        # conv{start+1}..conv4 run as TensorRT dense convolutions. ``>= 5`` (or 0)
+        # means the whole tail stays sparse. Recording modes always use sparse.
+        dense_start = self.dense_from_stage - 1
+        dense_ok = 0 <= dense_start <= 3 and not (
+            record_time or record_int_vcoords or record_int_indices
+        )
+        if dense_ok and dense_start == 0:
+            self._run_tile_drop(batch_dict)
+            batch_dict['x_conv4_out'] = self.dense_tail(
+                input_sp_tensor,
+                resdiv,
+                batch_dict.get('resolution_idx', 0),
+                num_voxels if record_vcounts else None,
+                crop=batch_dict.get('dense_crop'),
+                clip=batch_dict.get('dense_crop_clip', False),
+            )
+
         x_conv1 = self.conv1(input_sp_tensor)
-        x_conv2_0 = self.conv2[0][0](x_conv1)
+        if dense_ok and dense_start == 1:
+            # conv2..4 dense: densify right after conv1
+            self._run_tile_drop(batch_dict)
+            batch_dict['x_conv4_out'] = self.dense_tail(
+                x_conv1,
+                resdiv,
+                batch_dict.get('resolution_idx', 0),
+                num_voxels if record_vcounts else None,
+                crop=batch_dict.get('dense_crop'),
+                clip=batch_dict.get('dense_crop_clip', False),
+            )
+        else:
+            x_conv2_0 = self.conv2[0][0](x_conv1)
 
-        if record_time:
-            events.append(torch.cuda.Event(enable_timing=True))
-            events[-1].record()
-        if record_vcounts:
-            num_voxels.append(x_conv2_0.indices.size(0))
-        if record_int_indices:
-            vinds.append(x_conv2_0.indices)
-        if record_int_vcoords:
-            voxel_tile_coords = torch.div(x_conv2_0.indices[:, -1], tile_size_voxels // 2, \
-                    rounding_mode='trunc')
-            voxel_dist = torch.bincount(voxel_tile_coords, minlength=num_tiles)[:num_tiles]
-            vcoords.append(voxel_dist.unsqueeze(0))
+            if record_time:
+                events.append(torch.cuda.Event(enable_timing=True))
+                events[-1].record()
+            if record_vcounts:
+                num_voxels.append(x_conv2_0.indices.size(0))
+            if record_int_indices:
+                vinds.append(x_conv2_0.indices)
+            if record_int_vcoords:
+                voxel_tile_coords = torch.div(x_conv2_0.indices[:, -1], tile_size_voxels // 2, \
+                        rounding_mode='trunc')
+                voxel_dist = torch.bincount(voxel_tile_coords, minlength=num_tiles)[:num_tiles]
+                vcoords.append(voxel_dist.unsqueeze(0))
 
-        x_conv2_0 = x_conv2_0.replace_feature(self.conv2[0][1](x_conv2_0.features))
-        x_conv2_0 = x_conv2_0.replace_feature(self.conv2[0][2](x_conv2_0.features))
-        x_conv2_1 = self.conv2[1](x_conv2_0)
-        x_conv2 = self.conv2[2](x_conv2_1)
-        x_conv3_0 = self.conv3[0][0](x_conv2)
+            x_conv2_0 = x_conv2_0.replace_feature(self.conv2[0][1](x_conv2_0.features))
+            x_conv2_0 = x_conv2_0.replace_feature(self.conv2[0][2](x_conv2_0.features))
+            x_conv2_1 = self.conv2[1](x_conv2_0)
+            x_conv2 = self.conv2[2](x_conv2_1)
 
-        if record_time:
-            events.append(torch.cuda.Event(enable_timing=True))
-            events[-1].record()
-        if record_vcounts:
-            num_voxels.append(x_conv3_0.indices.size(0))
-        if record_int_indices:
-            vinds.append(x_conv3_0.indices)
-        if record_int_vcoords:
-            voxel_tile_coords = torch.div(x_conv3_0.indices[:, -1], tile_size_voxels // 4, \
-                    rounding_mode='trunc')
-            voxel_dist = torch.bincount(voxel_tile_coords, minlength=num_tiles)[:num_tiles]
-            vcoords.append(voxel_dist.unsqueeze(0))
 
-        x_conv3_0 = x_conv3_0.replace_feature(self.conv3[0][1](x_conv3_0.features))
-        x_conv3_0 = x_conv3_0.replace_feature(self.conv3[0][2](x_conv3_0.features))
-        x_conv3_1 = self.conv3[1](x_conv3_0)
-        x_conv3 = self.conv3[2](x_conv3_1)
-        x_conv4_0 = self.conv4[0][0](x_conv3)
+            # Dense emulation of conv3/conv4: skip the sparse tail entirely and write
+            # the same full-grid dense tensor the sparse path's ``.dense()`` gives.
+            if dense_ok and dense_start == 2:
+                self._run_tile_drop(batch_dict)
+                batch_dict['x_conv4_out'] = self.dense_tail(
+                    x_conv2,
+                    resdiv,
+                    batch_dict.get('resolution_idx', 0),
+                    num_voxels if record_vcounts else None,
+                    crop=batch_dict.get('dense_crop'),
+                    clip=batch_dict.get('dense_crop_clip', False),
+                )
+            else:
+                x_conv3_0 = self.conv3[0][0](x_conv2)
 
-        if record_time:
-            events.append(torch.cuda.Event(enable_timing=True))
-            events[-1].record()
-        if record_vcounts:
-            num_voxels.append(x_conv4_0.indices.size(0))
-        if record_int_indices:
-            vinds.append(x_conv4_0.indices)
-        if record_int_vcoords:
-            voxel_tile_coords = torch.div(x_conv4_0.indices[:, -1], tile_size_voxels // 8, \
-                    rounding_mode='trunc')
-            voxel_dist = torch.bincount(voxel_tile_coords, minlength=num_tiles)[:num_tiles]
-            vcoords.append(voxel_dist.unsqueeze(0))
+                if record_time:
+                    events.append(torch.cuda.Event(enable_timing=True))
+                    events[-1].record()
+                if record_vcounts:
+                    num_voxels.append(x_conv3_0.indices.size(0))
+                if record_int_indices:
+                    vinds.append(x_conv3_0.indices)
+                if record_int_vcoords:
+                    voxel_tile_coords = torch.div(x_conv3_0.indices[:, -1], tile_size_voxels // 4, \
+                            rounding_mode='trunc')
+                    voxel_dist = torch.bincount(voxel_tile_coords, minlength=num_tiles)[:num_tiles]
+                    vcoords.append(voxel_dist.unsqueeze(0))
 
-        x_conv4_0 = x_conv4_0.replace_feature(self.conv4[0][1](x_conv4_0.features))
-        x_conv4_0 = x_conv4_0.replace_feature(self.conv4[0][2](x_conv4_0.features))
-        x_conv4_1 = self.conv4[1](x_conv4_0)
-        x_conv4 = self.conv4[2](x_conv4_1)
+                x_conv3_0 = x_conv3_0.replace_feature(self.conv3[0][1](x_conv3_0.features))
+                x_conv3_0 = x_conv3_0.replace_feature(self.conv3[0][2](x_conv3_0.features))
+                x_conv3_1 = self.conv3[1](x_conv3_0)
+                x_conv3 = self.conv3[2](x_conv3_1)
 
-        batch_dict['x_conv4_out'] = x_conv4.dense()
+                if dense_ok and dense_start == 3:
+                    self._run_tile_drop(batch_dict)
+                    batch_dict['x_conv4_out'] = self.dense_tail(
+                        x_conv3,
+                        resdiv,
+                        batch_dict.get('resolution_idx', 0),
+                        num_voxels if record_vcounts else None,
+                        crop=batch_dict.get('dense_crop'),
+                        clip=batch_dict.get('dense_crop_clip', False),
+                    )
+                else:
+                    x_conv4_0 = self.conv4[0][0](x_conv3)
+
+                    if record_time:
+                        events.append(torch.cuda.Event(enable_timing=True))
+                        events[-1].record()
+                    if record_vcounts:
+                        num_voxels.append(x_conv4_0.indices.size(0))
+                    if record_int_indices:
+                        vinds.append(x_conv4_0.indices)
+                    if record_int_vcoords:
+                        voxel_tile_coords = torch.div(x_conv4_0.indices[:, -1], tile_size_voxels // 8, \
+                                rounding_mode='trunc')
+                        voxel_dist = torch.bincount(voxel_tile_coords, minlength=num_tiles)[:num_tiles]
+                        vcoords.append(voxel_dist.unsqueeze(0))
+
+                    x_conv4_0 = x_conv4_0.replace_feature(self.conv4[0][1](x_conv4_0.features))
+                    x_conv4_0 = x_conv4_0.replace_feature(self.conv4[0][2](x_conv4_0.features))
+                    x_conv4_1 = self.conv4[1](x_conv4_0)
+                    x_conv4 = self.conv4[2](x_conv4_1)
+
+                    batch_dict['x_conv4_out'] = x_conv4.dense()
 
         if record_time:
             events.append(torch.cuda.Event(enable_timing=True))
