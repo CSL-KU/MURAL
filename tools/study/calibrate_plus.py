@@ -372,9 +372,7 @@ def main():
     if not args.canonical_only:
         model.mural_plus = MuralPlusCalib(spaces=spaces, eligibility=elig)
         model.mural_plus_ds = build_ds(
-            suffix_ms, {"h": hs, "w": ws, "ms": tail_rows},
-            {r: float(np.percentile(v, args.pc)) for r, v in tail_wcet.items()}
-            if tail_wcet else {},
+            suffix_ms, {"h": hs, "w": ws, "ms": tail_rows}, {},
         )
         tail_out = {"h": hs, "w": ws, "ms": tail_rows}
 
@@ -383,9 +381,8 @@ def main():
     e2e = defaultdict(list)
     tail_wcet = defaultdict(list)
     resid = defaultdict(list)
-    collect_glue = (regressions_ok
-                    and model.mural_plus_ds is not None
-                    and bool(model.mural_plus_ds.tail_wcet_ms))
+    frame_recs = []  # (res, measured_ts, prediction_without_tail_wcet)
+    collect_glue = regressions_ok and model.mural_plus_ds is not None
     for fi, idx in enumerate(idxs):
         for res in range(num_res):
             os.environ["FIXED_RES_IDX"] = str(res)
@@ -402,19 +399,34 @@ def main():
                             - model._mp_sched_end_ms
                         )
                         tail.append(
-                            model._time_dict["CenterHead-GenBox"][-1]
+                            model._time_dict["Forecast"][-1]
+                            + model._time_dict["CenterHead-GenBox"][-1]
                             + model._time_dict["PostProcess"][-1]
                         )
                 e2e[(res, suffix)].append(float(np.median(ts)))
                 if collect_glue and model._mp_last_pred_ms is not None:
-                    resid[res].append(
-                        float(np.median(ts)) - float(model._mp_last_pred_ms)
+                    # Remove whatever tail_wcet the loaded model used so the
+                    # residual can be evaluated against the new tail_wcet
+                    # measured in this pass.
+                    old_tail = float(
+                        model.mural_plus_ds.tail_wcet_ms.get(res, 0.0)
                     )
+                    frame_recs.append((
+                        res,
+                        float(np.median(ts)),
+                        float(model._mp_last_pred_ms) - old_tail,
+                    ))
                 if not suffix:
                     tail_wcet[res].extend(tail)
         print(f"  canonical [{fi + 1}/{len(idxs)}] idx={idx}")
     os.environ.pop("FIXED_RES_IDX", None)
     os.environ.pop("FIXED_SUFFIX", None)
+
+    tail_wcet_p99 = {
+        r: float(np.percentile(v, args.pc)) for r, v in tail_wcet.items()
+    }
+    for res, ts_med, pred_base in frame_recs:
+        resid[res].append(ts_med - (pred_base + tail_wcet_p99.get(res, 0.0)))
 
     calib = MuralPlusCalib(
         spaces=spaces,
@@ -439,9 +451,7 @@ def main():
     else:
         out["suffix_ms"] = {str(k): v for k, v in suffix_ms.items()}
         out["tail_ms"] = {"h": hs, "w": ws, "ms": tail_rows}
-    out["tail_wcet_ms"] = {
-        str(r): float(np.percentile(v, args.pc)) for r, v in tail_wcet.items()
-    }
+    out["tail_wcet_ms"] = {str(r): v for r, v in tail_wcet_p99.items()}
     glue = {r: max(0.0, float(np.percentile(v, args.pc)))
             for r, v in resid.items() if v}
     out["glue_ms"] = {str(r): v for r, v in glue.items()}
@@ -451,8 +461,7 @@ def main():
         json.dump(out, f, indent=2)
     print(f"\nwrote {args.out}")
     print("min e2e:", {k: round(v, 1) for k, v in calib.e2e_min_ms.items()})
-    print("tail wcet:", {k: round(v, 1) for k, v in
-                         {r: float(np.percentile(v, args.pc)) for r, v in tail_wcet.items()}.items()})
+    print("tail wcet:", {r: round(v, 1) for r, v in tail_wcet_p99.items()})
 
 
 if __name__ == "__main__":

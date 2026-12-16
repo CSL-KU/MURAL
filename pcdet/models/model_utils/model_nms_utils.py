@@ -34,6 +34,11 @@ def class_agnostic_nms(box_scores : torch.Tensor, box_preds : torch.Tensor, nms_
         selected = original_idxs[selected]
     return selected, src_box_scores[selected]
 
+def class_agnostic_nms_ordered(boxes_ordered: torch.Tensor, thresh: float):
+    """NMS over boxes already ordered by descending score within each group."""
+    return iou3d_nms_utils.nms_gpu_ordered(boxes_ordered[:, 0:7], thresh)
+
+
 def multi_classes_nms(cls_scores : torch.Tensor, box_preds : torch.Tensor, nms_type : str , nms_thresh : float,
         nms_post_maxsize : int, nms_pre_maxsize : int, score_thresh : Optional[float] = None):
     """

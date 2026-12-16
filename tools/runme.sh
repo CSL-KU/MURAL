@@ -31,7 +31,9 @@ DEADLINES=${DEADLINES:-275,225,175,125,75}
 PER_SCENE_CALIB=${PER_SCENE_CALIB:-5}
 
 MODEL=mural_p0100_0128_0200
-PLUS="calib_files/mural_plus_${MODEL}_${PMODE}.json"
+METHOD=$(awk '/^    METHOD:/{print $2; exit}' cfgs/nuscenes_models/mural_pillarnet_0100_0128_0200.yaml)
+PLUS="calib_files/mural_plus_${MODEL}_m${METHOD}_${PMODE}.json"
+SWEEP_OUT=${SWEEP_OUT:-study/sweep_m${METHOD}}
 
 runpy() {
   if [ "$USE_DOCKER" = "1" ]; then
@@ -86,7 +88,7 @@ sweep() {
   local runner=direct
   [ "$USE_DOCKER" = "1" ] && runner=docker
   python3 study/sweep_deadlines.py --runner "$runner" --image "$IMAGE" \
-    --deadlines "$DEADLINES" --calib "$PWD/$PLUS" --out study/sweep
+    --deadlines "$DEADLINES" --calib "$PWD/$PLUS" --out "$SWEEP_OUT"
 }
 
 case "$MODE" in

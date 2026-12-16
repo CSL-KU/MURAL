@@ -213,6 +213,7 @@ class MURAL(Detector3DTemplate):
         self.update_time_dict({
             'Sched' : [],
             'VFE' : [],
+            'Forecast' : [],
         })
         self.update_time_dict({l : [] for l in middle_layer[self.dettype]})
         self.update_time_dict({
@@ -357,10 +358,8 @@ class MURAL(Detector3DTemplate):
             gmax = int(self.backbone_3d.sparse_shape[0])
             need_box = self.mural_plus_ds is not None or fixed_res_idx > -1
 
-            pc0 = all_counts = None
-            xy = None
+            all_counts = None
             if need_box:
-                pc0, all_counts = self.mpc_script(points[:, 1:3], 0)
                 # Per-resolution 32-pillar bins. ``get_xminmax_from_pc0`` returns
                 # bins of the res-0 coarse grid, which overrun the x_conv4 slice
                 # of coarser resolutions; ``get_minmax_inds`` scales by each
@@ -371,12 +370,14 @@ class MURAL(Detector3DTemplate):
                         xm[ri, 0] = 0
                         xm[ri, 1] = int(self.mpc_script.num_slices[ri]) - 1
                     self.x_minmax = xm
+                    extent = (0.0, 0.0, 0.0, 0.0)
                 else:
                     self.x_minmax = self.mpc_script.get_minmax_inds(points[:, 1])
+                    pxy = points[:, 1:3]
+                    xmin, xmax = torch.aminmax(pxy[:, 0])
+                    ymin, ymax = torch.aminmax(pxy[:, 1])
+                    extent = torch.stack((xmin, xmax, ymin, ymax)).tolist()
                 x_minmax_calculated = True
-                all_counts = all_counts.cpu()
-                xy = points[:, 1:3].detach().cpu().numpy()
-                extent = points_extent(xy)
 
             chosen_box = None
             self._mp_last_pred_ms = None
@@ -412,6 +413,21 @@ class MURAL(Detector3DTemplate):
                     )
                 else:
                     first_res_idx = 0
+                # When the measured minimum already rules out fine resolutions
+                # we can build only the candidate suffix in one batched call.
+                # Otherwise evaluate counts lazily per resolution so deadlines
+                # that pick res 0 do not pay for the coarser grids at all.
+                if first_res_idx > 0:
+                    all_counts = self.mpc_script.forward_counts(
+                        points[:, 1:3], first_res_idx
+                    ).cpu()
+                    counts_ready = [
+                        i >= first_res_idx for i in range(self.num_res)
+                    ]
+                else:
+                    all_counts = torch.zeros((self.num_res, 4),
+                                             dtype=torch.float32)
+                    counts_ready = [False] * self.num_res
                 pred_res_idx = None
                 self._mp_suffix = ()
                 for i in range(first_res_idx, self.num_res):
@@ -420,6 +436,11 @@ class MURAL(Detector3DTemplate):
                         batch_dict['abs_deadline_sec'] - time.time()
                     ) * 1000.0
                     cal = self.calibrators[i]
+                    if not counts_ready[i]:
+                        all_counts[i] = self.mpc_script.forward_count_one(
+                            points[:, 1:3], i
+                        ).cpu()
+                        counts_ready[i] = True
                     counts = all_counts[i].numpy()
                     vfe_ms = float(cal.quadratic_time_pred(
                         npts, cal.vfe_time_reg_coeffs,
@@ -445,6 +466,11 @@ class MURAL(Detector3DTemplate):
                     # best effort: coarsest resolution, cheapest config
                     pred_res_idx = self.num_res - 1
                     cal = self.calibrators[pred_res_idx]
+                    if not counts_ready[pred_res_idx]:
+                        all_counts[pred_res_idx] = self.mpc_script.forward_count_one(
+                            points[:, 1:3], pred_res_idx
+                        ).cpu()
+                        counts_ready[pred_res_idx] = True
                     counts = all_counts[pred_res_idx].numpy()
                     vfe_ms = float(cal.quadratic_time_pred(
                         npts, cal.vfe_time_reg_coeffs,
@@ -490,6 +516,13 @@ class MURAL(Detector3DTemplate):
                 chosen_box = build_box(
                     extent, self.all_pc_ranges[pred_res_idx], grid, b0, b1
                 )
+            if (need_box and all_counts is None and fixed_res_idx > -1
+                    and self.mural_plus_ds is not None):
+                all_counts = torch.zeros((self.num_res, 4),
+                                         dtype=torch.float32)
+                all_counts[pred_res_idx] = self.mpc_script.forward_count_one(
+                    points[:, 1:3], pred_res_idx
+                ).cpu()
             if chosen_box is not None:
                 self._mp_box = chosen_box
                 self._mp_dropped = 0
@@ -509,11 +542,14 @@ class MURAL(Detector3DTemplate):
                 batch_dict['_mp_tile_drop'] = self._mp_tile_drop
                 # Fixed-resolution runs are used to calibrate the unmodelled
                 # plumbing term: produce the same prediction the scheduler
-                # would, without the glue constant.
+                # would, without the glue constant. In normal scheduling the
+                # scheduler already set _mp_last_pred_ms, so only fill it in
+                # for fixed-res / fallback frames.
                 if (self.mural_plus_ds is not None and all_counts is not None
-                        and not self.is_calibrating()):
-                    cal = self.calibrators[self.res_idx]
-                    counts = all_counts[self.res_idx].numpy()
+                        and not self.is_calibrating()
+                        and self._mp_last_pred_ms is None):
+                    cal = self.calibrators[pred_res_idx]
+                    counts = all_counts[pred_res_idx].numpy()
                     vfe_ms = float(cal.quadratic_time_pred(
                         points.size(0), cal.vfe_time_reg_coeffs,
                         cal.vfe_time_reg_intercepts, cal.num_points_normalizer,
@@ -523,7 +559,7 @@ class MURAL(Detector3DTemplate):
                         cal.bb3d_time_reg_intercepts, cal.num_voxels_normalizer,
                     )
                     self._mp_last_pred_ms = self.mural_plus_ds.predict(
-                        self.res_idx, self._mp_suffix, vfe_ms, sp_stage,
+                        pred_res_idx, self._mp_suffix, vfe_ms, sp_stage,
                         chosen_box,
                     )
 
@@ -724,7 +760,10 @@ class MURAL(Detector3DTemplate):
                 self.measure_time_start('Backbone3D')
                 if self.is_calibrating():
                     batch_dict['record_time'] = True # returns bb3d_layer_time_events
-                batch_dict['record_int_vcounts'] = True # returns bb3d_num_voxels, no overhead
+                # Only the timing calibration consumes these counts. During
+                # normal eval the dense tail would otherwise sync per stage
+                # (int(mask.sum())), exposing CPU work and blocking overlap.
+                batch_dict['record_int_vcounts'] = self.is_calibrating()
                 if self.dettype == 'PillarNet':
                     batch_dict = self.backbone_3d.forward_up_to_dense(batch_dict)
                     conv_inp = batch_dict['x_conv4_out']
@@ -744,7 +783,12 @@ class MURAL(Detector3DTemplate):
                 self.optimize(conv_inp)
 
             self.measure_time_start('DenseOps')
+            # Forecasting is content-dependent (previous frame's detections) and
+            # runs on CPU/GPU before the dense tail; time it separately so the
+            # calibration can include it in the per-resolution tail WCET.
+            self.measure_time_start('Forecast')
             forecasted_dets = self.do_forecast(batch_dict)
+            self.measure_time_end('Forecast')
             if self.dense_conv_opt_on:
                 # The all-sparse case has no merge point inside the backbone, so
                 # its tile drop happens here; densified cases already ran it just

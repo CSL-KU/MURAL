@@ -174,6 +174,45 @@ feasible minimum; plus still halves the miss rate (43 % vs 81 %) and keeps a
 substantially higher mAP. Miss rates differ by a fraction of a percent at 125
 and 225 ms (3 vs 1 and 1 vs 0 frames).
 
+## METHOD 6 (FRC on, overhead-optimized)
+
+Forecasting is enabled for both arms (`METHOD: 6`, `SERIAL_FORECAST=1`,
+`SERIAL_GENBOX=1`). Shared latency optimizations:
+
+- Scheduler voxel counts computed lazily per candidate resolution and at each
+  resolution's native grid; GPU `aminmax` for extent/x bins.
+- Batched GPU→CPU transfer per tensor key; one ordered NMS over all six heads
+  (head x-offset isolates heads, outputs use unshifted boxes).
+- `record_int_vcounts` only during calibration, removing dense-tail GPU syncs
+  that exposed the CPU forecaster.
+- Fixed the glue/fixed-res prediction path to use `pred_res_idx`, not the
+  previous frame's `self.res_idx`.
+- `calibrate_plus.py --canonical-only` computes glue in one pass against the
+  newly measured `tail_wcet`.
+
+Calibration (M6, pmode_0002): action space unchanged `[sparse,(4,),(3,4)]`;
+`tail_wcet` 8.54–8.69 ms; `glue_ms` 1.25–3.69 ms; res0 minima
+96.2/93.5/97.3 ms and res5 minima 59.6/54.9/50.7 ms (sparse / `(4,)` / `(3,4)`).
+
+Validation (60 val frames × 6 deadlines, both arms):
+- absolute over-deadline: MURAL 29/360 (8.1 %), plus 6/360 (1.7 %).
+- scheduler overhead p50 4.3 ms (was ~9 ms); tile drops MURAL 129 bins/14
+  frames, plus 111/8.
+
+Full-val M6 sweep (5823 frames, pmode_0002):
+
+| deadline (ms) | MURAL mAP / NDS | MURAL miss% | mural_plus mAP / NDS | plus miss% |
+|---:|---:|---:|---:|---:|
+| 275 | 0.5916 / 0.6709 | 0.00 | 0.5916 / 0.6709 | 0.00 |
+| 225 | 0.5914 / 0.6708 | 0.02 | 0.5915 / 0.6709 | 0.02 |
+| 175 | 0.5866 / 0.6673 | 0.14 | 0.5868 / 0.6677 | 0.22 |
+| 125 | 0.5544 / 0.6430 | 0.17 | 0.5640 / 0.6494 | 0.09 |
+| 100 | 0.4983 / 0.5980 | 0.29 | 0.5236 / 0.6202 | 0.05 |
+| 75 | 0.1090 / 0.3407 | 62.9 | 0.4161 / 0.5088 | 0.29 |
+
+Pre-optimization M6 sweep is kept in `study/sweep_m6_preopt`; M7 sweep is in
+`study/sweep_m7`.
+
 ## Notes / open items
 
 - The fully-occupied merge bound is conservative on sparse frames; the measured

@@ -141,6 +141,13 @@ def nms_gpu(boxes : torch.Tensor, scores : torch.Tensor, thresh : float, pre_max
     num_out = torch.ops.iou3d_nms_cuda.nms_gpu(boxes.cuda(), keep, thresh)
     return order[keep[:num_out]].contiguous()
 
+def nms_gpu_ordered(boxes : torch.Tensor, thresh : float):
+    """NMS for boxes already ordered by descending score (one batched launch)."""
+    keep = torch.empty(boxes.size(0), dtype=torch.long)
+    num_out = torch.ops.iou3d_nms_cuda.nms_gpu(boxes.cuda().contiguous(), keep, thresh)
+    return keep[:num_out]
+
+
 def nms_normal_gpu(boxes : torch.Tensor, scores: torch.Tensor, thresh : float):
     """
     :param boxes: (N, 7) [x, y, z, dx, dy, dz, heading]

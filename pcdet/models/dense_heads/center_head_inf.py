@@ -315,54 +315,168 @@ class CenterHeadInf(nn.Module):
 
         return final_dict
 
+    def decode_pred_dict_cpu(self, cls_mapping: torch.Tensor,
+            pred_dict: Dict[str,torch.Tensor], topk_output: List[torch.Tensor]) \
+            -> Dict[str,torch.Tensor]:
+        if self.optimize_attr_convs:
+            center = pred_dict['center'].flatten(-3)
+            center_z = pred_dict['center_z'].flatten(-3)
+            dim = pred_dict['dim'].flatten(-3).exp()
+            rot = pred_dict['rot'].flatten(-3)
+            rot_cos = rot[:, :1]
+            rot_sin = rot[:, 1:2]
+            vel = pred_dict['vel'].flatten(-3) if 'vel' in self.head_order else None
+            iou = (pred_dict['iou'].flatten(-3) + 1) * 0.5 if 'iou' in pred_dict else None
+            final_pred_dicts = centernet_utils.decode_bbox_from_heatmap_sliced(
+                rot_cos, rot_sin, center, center_z, dim,
+                self.point_cloud_range, self.voxel_size,
+                self.feature_map_stride, self.max_obj_per_sample,
+                self.post_center_limit_range, topk_output,
+                vel, iou, self.score_thresh
+            )
+        else:
+            batch_hm = pred_dict['hm']
+            batch_center = pred_dict['center']
+            batch_center_z = pred_dict['center_z']
+            batch_dim = pred_dict['dim'].exp()
+            batch_rot_cos = pred_dict['rot'][:, 0].unsqueeze(dim=1)
+            batch_rot_sin = pred_dict['rot'][:, 1].unsqueeze(dim=1)
+            batch_vel = pred_dict['vel'] if 'vel' in self.head_order else None
+            batch_iou = (pred_dict['iou'] + 1) * 0.5 if 'iou' in pred_dict else None
+            final_pred_dicts = centernet_utils.decode_bbox_from_heatmap(
+                batch_hm, batch_rot_cos, batch_rot_sin,
+                batch_center, batch_center_z, batch_dim,
+                self.point_cloud_range, self.voxel_size,
+                self.feature_map_stride, self.max_obj_per_sample,
+                self.post_center_limit_range, topk_output,
+                batch_vel, batch_iou, self.score_thresh
+            )
+        final_dict = final_pred_dicts[0]
+        final_dict['pred_labels'] = cls_mapping[final_dict['pred_labels'].long()]
+        if self.use_iou_to_rectify_score and 'pred_iou' in final_dict:
+            pred_iou = torch.clamp(final_dict['pred_iou'], min=0, max=1.0)
+            final_dict['pred_scores'] = torch.pow(
+                final_dict['pred_scores'],
+                1 - self.iou_rectifier[final_dict['pred_labels']]
+            ) * torch.pow(pred_iou, self.iou_rectifier[final_dict['pred_labels']])
+        return final_dict
+
     def generate_predicted_boxes(self, batch_size: int, pred_dicts: List[Dict[str,torch.Tensor]],\
             topk_outputs : List[List[torch.Tensor]], forecasted_dets : Optional[List[Dict[str,torch.Tensor]]]) \
             -> List[Dict[str,torch.Tensor]]:
 
         assert batch_size == 1
+        n_heads = len(pred_dicts)
 
-        ret_dict : List[Dict[str,List[torch.Tensor]]] = [{
-            'pred_boxes': [],
-            'pred_scores': [],
-            'pred_labels': [],
-        } for k in range(batch_size)]
+        # One batched transfer per tensor key instead of one per tensor/head.
+        # The per-head tensors have identical shapes, so cat/chunk preserves
+        # them exactly while avoiding dozens of tiny D2H copies and syncs.
+        keys = list(pred_dicts[0].keys())
+        chunks_by_key: Dict[str, List[torch.Tensor]] = {}
+        for k in keys:
+            tensors: List[torch.Tensor] = []
+            for pd in pred_dicts:
+                tensors.append(pd[k])
+            cat = torch.cat(tensors, dim=0).cpu()
+            chunks_by_key[k] = list(torch.chunk(cat, n_heads, dim=0))
+        preds_cpu: List[Dict[str,torch.Tensor]] = []
+        for i in range(n_heads):
+            d: Dict[str,torch.Tensor] = {}
+            for k in keys:
+                d[k] = chunks_by_key[k][i]
+            preds_cpu.append(d)
 
-        futs : List[torch.jit.Future[Dict[str,torch.Tensor]]] = []
-        torch.cuda.synchronize()
-        if self.serial_genbox:
-            for idx, pred_dict in enumerate(pred_dicts):  # num det heads
-                cls_mapping = self.class_id_mapping_each_head[idx]
-                final_dict = self.generate_predicted_boxes_single_head(
-                        cls_mapping, pred_dict, topk_outputs[idx],
-                        forecasted_dets[idx] if forecasted_dets is not None else None)
-                ret_dict[0]['pred_boxes'].append(final_dict['pred_boxes'])
-                ret_dict[0]['pred_scores'].append(final_dict['pred_scores'])
-                ret_dict[0]['pred_labels'].append(final_dict['pred_labels'])
-        else:
-            for idx, pred_dict in enumerate(pred_dicts):  # num det heads
-                cls_mapping = self.class_id_mapping_each_head[idx]
-                final_dict_fut = torch.jit.fork(self.generate_predicted_boxes_single_head,
-                        cls_mapping, pred_dict, topk_outputs[idx],
-                        forecasted_dets[idx] if forecasted_dets is not None else None)
-                futs.append(final_dict_fut)
+        n_top = len(topk_outputs[0])
+        topk_chunks: List[List[torch.Tensor]] = []
+        for j in range(n_top):
+            tensors = []
+            for tk in topk_outputs:
+                tensors.append(tk[j])
+            cat = torch.cat(tensors, dim=0).cpu()
+            topk_chunks.append(list(torch.chunk(cat, n_heads, dim=0)))
+        topks_cpu: List[List[torch.Tensor]] = []
+        for i in range(n_heads):
+            row: List[torch.Tensor] = []
+            for j in range(n_top):
+                row.append(topk_chunks[j][i])
+            topks_cpu.append(row)
 
-            for final_dict_fut in futs:
-                final_dict = torch.jit.wait(final_dict_fut)
-                ret_dict[0]['pred_boxes'].append(final_dict['pred_boxes'])
-                ret_dict[0]['pred_scores'].append(final_dict['pred_scores'])
-                ret_dict[0]['pred_labels'].append(final_dict['pred_labels'])
+        # Decode each head on CPU, then run one batched NMS over all heads.
+        # Per-head top-k/score ordering is reproduced exactly as in the old
+        # per-head path; a large x offset per head makes cross-head IoU zero,
+        # and the output boxes are taken from the unshifted copies. This
+        # replaces six small NMS launches (each paying cudaMalloc/cudaFree and
+        # transfer overhead) with one launch without changing head decisions.
+        head_offset = 512.0
+        use_agnostic = self.nms_type not in ['circle_nms', 'multi_class_nms']
+        all_boxes: List[torch.Tensor] = []
+        all_nms_boxes: List[torch.Tensor] = []
+        all_scores: List[torch.Tensor] = []
+        all_labels: List[torch.Tensor] = []
+        all_head_ids: List[torch.Tensor] = []
+        for idx in range(n_heads):
+            fd = self.decode_pred_dict_cpu(
+                self.class_id_mapping_each_head[idx],
+                preds_cpu[idx], topks_cpu[idx])
+            boxes = fd['pred_boxes']
+            scores = fd['pred_scores']
+            labels = fd['pred_labels']
+            if forecasted_dets is not None:
+                fc = forecasted_dets[idx]
+                boxes = torch.cat((boxes, fc['pred_boxes']), dim=0)
+                scores = torch.cat((scores, fc['pred_scores']), dim=0)
+                labels = torch.cat((labels, fc['pred_labels']), dim=0)
+            n = boxes.size(0)
+            if use_agnostic and n > 0:
+                k = min(self.nms_pre_maxsize[0], n)
+                scores_top, top_idx = torch.topk(scores, k)
+                order = scores_top.sort(0, descending=True)[1]
+                top_idx = top_idx[order]
+                boxes = boxes[top_idx]
+                scores = scores[top_idx]
+                labels = labels[top_idx]
+                boxes_nms = boxes.clone()
+                boxes_nms[:, 0] = boxes_nms[:, 0] + float(idx) * head_offset
+                all_nms_boxes.append(boxes_nms)
+            all_boxes.append(boxes)
+            all_scores.append(scores)
+            all_labels.append(labels)
+            all_head_ids.append(torch.full((n,), idx, dtype=torch.long))
+        if not all_boxes:
+            return [self.get_empty_det_dict()]
+        boxes_all = torch.cat(all_boxes, dim=0)
+        scores_all = torch.cat(all_scores, dim=0)
+        labels_all = torch.cat(all_labels, dim=0)
+        head_all = torch.cat(all_head_ids, dim=0)
 
-        final_ret_dict : List[Dict[str,torch.Tensor]] = []
-        for k in range(batch_size):
-            if not ret_dict[k]['pred_boxes']:
-                final_ret_dict.append(self.get_empty_det_dict())
+        if use_agnostic:
+            if boxes_all.size(0) > 0:
+                nms_boxes = torch.cat(all_nms_boxes, dim=0)
+                keep = model_nms_utils.class_agnostic_nms_ordered(
+                    nms_boxes, self.nms_thresh[0])
+                sel_parts: List[torch.Tensor] = []
+                keep_head = head_all[keep]
+                for h in range(n_heads):
+                    sel_h = keep[keep_head == h]
+                    sel_h = sel_h[:self.nms_post_maxsize[0]]
+                    sel_parts.append(sel_h)
+                selected = torch.cat(sel_parts, dim=0)
             else:
-                final_ret_dict.append({
-                    'pred_boxes': torch.cat(ret_dict[k]['pred_boxes'], dim=0),
-                    'pred_scores' : torch.cat(ret_dict[k]['pred_scores'], dim=0),
-                    'pred_labels' : torch.cat(ret_dict[k]['pred_labels'], dim=0) + 1})
+                selected = torch.zeros(0, dtype=torch.long)
+        elif self.nms_type == 'multi_class_nms':
+            selected, _ = model_nms_utils.multi_classes_nms_mmdet(
+                scores_all, boxes_all, labels_all,
+                self.nms_thresh, self.nms_post_maxsize, self.nms_pre_maxsize, None
+            )
+        else:
+            selected = torch.arange(boxes_all.size(0), dtype=torch.long)
 
-        return final_ret_dict
+        final_dict = {
+            'pred_boxes': boxes_all[selected],
+            'pred_scores': scores_all[selected],
+            'pred_labels': labels_all[selected] + 1,
+        }
+        return [final_dict]
 
     def ordered_outp_names(self, include_hm=True):
         names =  (['hm'] if include_hm else []) + list(self.separate_head_cfg.HEAD_ORDER)

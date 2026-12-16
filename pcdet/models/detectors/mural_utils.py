@@ -215,6 +215,48 @@ class MultiVoxelCounter(torch.nn.Module):
                 self.num_slices[fri])  # bulk of computation happens here
         return pc0, voxel_counts.T
 
+    @torch.jit.export
+    def forward_count_one(self, points_xy: torch.Tensor, i: int) -> torch.Tensor:
+        gx = self.grid_sizes[i][0]
+        gy = self.grid_sizes[i][1]
+        grid = torch.zeros([1, 1, gx + 8, gy + 8],
+                           device=points_xy.device, dtype=torch.float32)
+        coords = ((points_xy - self.pc_range_mins[i]) /
+                  self.pillar_sizes[i]).int()
+        grid[0, 0, coords[:, 1], coords[:, 0]] = 1.0
+        _, counts = PillarRes18BackBone8x_pillar_calc(grid, 1)
+        return counts[:, 0]
+
+    @torch.jit.export
+    def forward_counts(self, points_xy : torch.Tensor, first_res_idx : int = 0) \
+            -> torch.Tensor:
+        """Per-resolution voxel counts, computed at each resolution's native grid.
+
+        Only resolutions ``first_res_idx..num_res-1`` are evaluated. The
+        counts are identical to ``forward()``'s second return value; the dense
+        occupancy grid and its maxpools are built at each resolution's own
+        size instead of padding every channel into the res-0 grid.
+        """
+        fri = first_res_idx
+        out = torch.zeros((self.num_res, 4), dtype=torch.float32,
+                          device=points_xy.device)
+        for i in range(fri, self.num_res):
+            gx = self.grid_sizes[i][0]
+            gy = self.grid_sizes[i][1]
+            # Extra zero border: maxpool boundary dilation of the old shared
+            # 1024-grid must not truncate active cells near the native edge.
+            grid = torch.zeros([1, 1, gx + 8, gy + 8],
+                               device=points_xy.device, dtype=torch.float32)
+            coords = ((points_xy - self.pc_range_mins[i]) /
+                      self.pillar_sizes[i]).int()
+            grid[0, 0, coords[:, 1], coords[:, 0]] = 1.0
+            # Only the total counts per pyramid level are needed here, so a
+            # single x slice avoids padding the width to a multiple of
+            # num_slices[i].
+            _, counts = PillarRes18BackBone8x_pillar_calc(grid, 1)
+            out[i, :] = counts[:, 0]
+        return out
+
     def forward(self, points_inds : torch.Tensor, first_res_idx : int = 0) \
             -> Tuple[torch.Tensor, torch.Tensor]:
         if self.dettype == 'PillarNet':
@@ -224,12 +266,9 @@ class MultiVoxelCounter(torch.nn.Module):
 
     @torch.jit.export
     def get_minmax_inds(self, points_x : torch.Tensor) -> torch.Tensor:
-        x_minmax = torch.empty((self.num_res, 2), dtype=torch.int)
         xmin, xmax = torch.aminmax(points_x)
-        minmax = torch.cat((xmin.unsqueeze(-1), xmax.unsqueeze(-1))).cpu()
-        for i in range(self.num_res):
-            minmax_s = minmax - self.pc_range_mins_cpu[i, 0]
-            minmax_s = (minmax_s / self.pillar_sizes_cpu[i, :2]).int()
-            x_minmax[i] = minmax_s // self.slice_sz
-        return x_minmax
+        minmax = torch.stack((xmin, xmax))
+        minmax_s = (minmax.unsqueeze(0) - self.pc_range_mins[:, 0:1]) / \
+                self.pillar_sizes
+        return (minmax_s.int() // self.slice_sz).cpu()
 
