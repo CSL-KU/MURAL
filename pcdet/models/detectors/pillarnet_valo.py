@@ -108,6 +108,7 @@ class PillarNetVALO(AnytimeTemplateV2):
                     self.dense_head.cls_id_to_det_head_idx_map))
         
         self.calc_ult_heatmap = False
+        self.serial_forecast = int(os.environ.get('SERIAL_FORECAST', '0')) > 0
         self.dense_head_scrpt = None
         self.filter_pc_range =  self.vfe.point_cloud_range + \
                 torch.tensor([0.01, 0.01, 0.01, -0.01, -0.01, -0.01]).cuda()
@@ -196,9 +197,17 @@ class PillarNetVALO(AnytimeTemplateV2):
                 cur_pose = self.token_to_pose[cur_token]
                 cur_ts = self.token_to_ts[cur_token] - self.scene_init_ts
 
-                fcdets_fut = self.forecaster.fork_forward(last_pred_dict, last_ctc,
-                        last_pose, last_ts, cur_pose, cur_ts, batch_dict['scene_reset'])
+                if self.serial_forecast:
+                    forecasted_dets = self.forecaster.forward(
+                        last_pred_dict, last_ctc, last_pose, last_ts,
+                        cur_pose, cur_ts, batch_dict['scene_reset'])
+                    fcdets_fut = None
+                else:
+                    forecasted_dets = None
+                    fcdets_fut = self.forecaster.fork_forward(last_pred_dict, last_ctc,
+                            last_pose, last_ts, cur_pose, cur_ts, batch_dict['scene_reset'])
             else:
+                forecasted_dets = None
                 fcdets_fut = None
 
             if not self.optimization_done[self.res_idx]:
@@ -243,7 +252,8 @@ class PillarNetVALO(AnytimeTemplateV2):
                 ult_heatmap[:, :, all_ys, all_xs] = all_scores
                 batch_dict['ult_heatmap'] = ult_heatmap
 
-            forecasted_dets = torch.jit.wait(fcdets_fut) if fcdets_fut is not None else None
+            if fcdets_fut is not None:
+                forecasted_dets = torch.jit.wait(fcdets_fut)
             if forecasted_dets is not None and len(forecasted_dets) != self.dense_head.num_det_heads:
                 forecasted_dets = None # NOTE this appears to be a bug, but dont know how to fix it
             batch_dict['final_box_dicts'] = self.dense_head_scrpt.forward_genbox(

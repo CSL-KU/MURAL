@@ -113,7 +113,9 @@ class PillarNetOpt(Detector3DTemplate):
             self.measure_time_start('Backbone3D')
             if self.is_calibrating():
                 batch_dict['record_time'] = True # returns bb3d_layer_time_events
-            batch_dict['record_int_vcounts'] = True # returns bb3d_num_voxels, no overhead
+            # Only timing calibration consumes these lists; keep normal eval
+            # free of the extra bookkeeping (same eval optimization as MURAL).
+            batch_dict['record_int_vcounts'] = self.is_calibrating()
             batch_dict = self.backbone_3d.forward_up_to_dense(batch_dict)
             x_conv4 = batch_dict['x_conv4_out']
             self.measure_time_end('Backbone3D')

@@ -374,11 +374,19 @@ class CenterHeadInf(nn.Module):
         keys = list(pred_dicts[0].keys())
         chunks_by_key: Dict[str, List[torch.Tensor]] = {}
         for k in keys:
-            tensors: List[torch.Tensor] = []
-            for pd in pred_dicts:
-                tensors.append(pd[k])
-            cat = torch.cat(tensors, dim=0).cpu()
-            chunks_by_key[k] = list(torch.chunk(cat, n_heads, dim=0))
+            if k == 'hm':
+                # Class counts differ per head, so hm channels cannot be
+                # concatenated along dim 0; copy each head separately.
+                hm_chunks: List[torch.Tensor] = []
+                for pd in pred_dicts:
+                    hm_chunks.append(pd[k].cpu())
+                chunks_by_key[k] = hm_chunks
+            else:
+                tensors: List[torch.Tensor] = []
+                for pd in pred_dicts:
+                    tensors.append(pd[k])
+                cat = torch.cat(tensors, dim=0).cpu()
+                chunks_by_key[k] = list(torch.chunk(cat, n_heads, dim=0))
         preds_cpu: List[Dict[str,torch.Tensor]] = []
         for i in range(n_heads):
             d: Dict[str,torch.Tensor] = {}

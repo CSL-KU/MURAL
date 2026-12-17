@@ -210,8 +210,9 @@ Full-val M6 sweep (5823 frames, pmode_0002):
 | 100 | 0.4983 / 0.5980 | 0.29 | 0.5236 / 0.6202 | 0.05 |
 | 75 | 0.1090 / 0.3407 | 62.9 | 0.4161 / 0.5088 | 0.29 |
 
-Pre-optimization M6 sweep is kept in `study/sweep_m6_preopt`; M7 sweep is in
-`study/sweep_m7`.
+Current artifacts: `study/sweep_m6` (MURAL / mural_plus), 
+`study/sweep_methods` (PillarNet baselines, VALO, MURAL m10, multi-baseline),
+and `study/results_comparison.csv` plus the mAP/NDS deadline plots.
 
 ## Notes / open items
 
