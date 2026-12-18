@@ -156,11 +156,12 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("--deadlines", default="275,225,175,125,75")
     p.add_argument("--arms", default="mural,mural_plus")
+    pmode = os.environ.get("PMODE", "pmode_0002")
     p.add_argument(
         "--calib",
         default=f"{REPO_ROOT}/MURAL/tools/calib_files/"
-                f"mural_plus_mural_p0100_0128_0200_pmode_0002.json")
-    p.add_argument("--out", default=f"{REPO_ROOT}/MURAL/tools/study/sweep")
+                f"mural_plus_mural_p0100_0128_0200_m6_{pmode}.json")
+    p.add_argument("--out", default=f"{REPO_ROOT}/MURAL/tools/study/sweep_m6")
     p.add_argument("--runner", choices=["direct", "docker"], default="direct")
     p.add_argument("--image", default="mural:jp72-orin")
     args = p.parse_args()

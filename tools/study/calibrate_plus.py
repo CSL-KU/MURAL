@@ -79,7 +79,8 @@ def parse_args():
     p.add_argument("--canon-warm", type=int, default=1)
     p.add_argument("--canon-iters", type=int, default=2)
     p.add_argument("--pc", type=float, default=99.0)
-    p.add_argument("--out", default="./calib_files/mural_plus.json")
+    pmode = os.environ.get("PMODE", "pmode_0002")
+    p.add_argument("--out", default=f"./calib_files/mural_plus_mural_p0100_0128_0200_m6_{pmode}.json")
     p.add_argument("--table-step", type=int, default=8)
     p.add_argument("--quick", action="store_true",
                    help="tiny shapes/frames; code-path smoke test only")

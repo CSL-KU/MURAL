@@ -182,7 +182,14 @@ provided scripts.
 
 5. **Power mode.** All reported results use `PMODE=pmode_0002` (8-SM Orin).
    Make sure the device is in that mode before calibration/sweeps; the
-   commands below pass `PMODE=pmode_0002` explicitly.
+   commands below pass `PMODE=pmode_0002` explicitly. The scripts are not
+   hard-coded to that value: set `PMODE=<mode>` consistently for calibration,
+   validation, and sweeps to run under another power mode. Calibration JSONs
+   and pmode-specific TRT engines are named by `PMODE`, and TRT engines are
+   built automatically under the new mode. If you switch PMODE in the same
+   workspace, use fresh calibration/sweep output dirs (or remove old eval
+   outputs) so existing result files from the previous mode are not skipped or
+   overwritten.
 
 ### Clean slate (optional, for a completely fresh run)
 
