@@ -68,54 +68,116 @@ commands.
 
 ## MURAL++ (adaptive densification) and comparison methods
 
-`MURAL_PLUS.md` describes the runtime method: per-stage eligibility and a
-per-resolution action space derived from calibration, an end-to-end WCET table
+`MURAL_PLUS.md` is the method reference: per-stage eligibility and a
+per-resolution action space derived from calibration, an end-to-end cost table
 per config, and the scheduler that picks the finest feasible resolution +
-densification suffix.
+densification suffix. MURAL++ and MURAL share the same checkpoint, DCO, FRC
+forecasting, tile-drop rule, calibration JSON and tail engine; densification of
+a sparse-backbone suffix is the only difference.
 
 Current scripts:
 - `calibrate_method.py` — built-in timing calibration for PillarNetOpt
-  baselines (DCO on), PillarNetVALO and MURAL method 18 (WS + DCO).
-- `calibrate_plus.py` — mural_plus eligibility, shape tables, canonical bounds,
-  `tail_wcet`, and `glue_ms`.
-- `validate_ds.py` — prediction check for both arms.
-- `sweep_deadlines.py` — MURAL vs mural_plus deadline sweep.
+  baselines (DCO on) and PillarNetVALO.
+- `calibrate_plus.py` — MURAL++ eligibility, shape tables, canonical bounds,
+  `tail_wcet`, and `glue_ms`; uses the shared MURAL stage partition.
+- `validate_ds.py` — prediction check for both MURAL and MURAL++ arms.
+- `sweep_deadlines.py` — MURAL vs MURAL++ deadline sweep (`study/sweep_m6`).
 - `sweep_methods.py` — deadline sweep for PillarNet 0.100/0.128/0.200,
-  PillarNetVALO, and the three-baseline switching method.
+  PillarNetVALO, and PillarNetMultiBaseline.
 
 Current result artifacts:
-- `sweep_m6/` — optimized MURAL / mural_plus full-val sweep (`rows.json`,
-  logs, `eval_dict_*.json`).
+- `sweep_m6/` — MURAL / MURAL++ full-val sweep (`rows.json`, logs,
+  `eval_dict_*.json`).
 - `sweep_methods/` — comparison methods full-val sweep.
-- `results_comparison.csv` — long-form results table for all methods.
-- `results_map_vs_deadline.png`, `results_nds_vs_deadline.png` — deadline plots.
+- `results_comparison.csv` — long-form results table (MURAL++, MURAL,
+  PillarNetVALO, PillarNetMulti, PillarNet-0.100/0.128/0.200).
+- `results_plot1.png` — mAP/NDS vs deadline for MURAL++, MURAL,
+  PillarNetVALO, PillarNetMulti.
+- `results_plot2.png` — mAP/NDS vs deadline for MURAL++, PillarNetMulti,
+  PillarNet-0.100, PillarNet-0.128, PillarNet-0.200.
 
-Entry point: `tools/runme.sh` (`calib`, `plus`, `validate`, `sweep`).
+Entry point: `tools/runme.sh` (`link`, `calib`, `plus`, `validate`, `sweep`).
 
-## Reproducing the results
+## Reproducing the results from scratch
 
 Run from `MURAL/tools`. All runs use the `mural:jp72-orin` container on
-`pmode_0002`, fp32 (no TF32), train split for calibration (`CALIBRATION=1`) and
-val split for evaluation (`CALIBRATION=0`). TRT engines are built automatically
-on first use if absent. Calibration skips data collection when the target JSON
-already exists; remove that JSON first if a forced re-collection is wanted.
+`pmode_0002` (8-SM Orin), fp32 with TF32/FP16 disabled, train split for
+calibration (`CALIBRATION=1`) and val split for evaluation (`CALIBRATION=0`).
+The shared stage partition is MURAL's grid-homogeneous split: stage 1 =
+`conv1` + `conv2` stride conv; stage 2 = `conv2` BN/ReLU + residual blocks +
+`conv3` stride conv; stage 3 = `conv3` BN/ReLU + residual blocks + `conv4`
+stride conv; stage 4 = `conv4` BN/ReLU + residual blocks + dense conversion.
+All methods use DCO (`OPTIMIZE_ATTR_CONVS`), the same shared GenBox/NMS path,
+serial forecasting, and lower-p99 bounds. Calibration bounds use 75 scenes x 5
+= 375 frames for every method except VALO, which uses 75 scenes x 10 = 750
+samples with one cycling tile configuration per sample. TRT engines are built
+automatically on first use; engines are fp32 dynamic-shape pmode-specific.
 
-### MURAL (m6) and mural_plus
+### Prerequisites
+
+- Container image `mural:jp72-orin` and working `sg docker` access.
+- nuScenes val/train infos and data linked under `../data/nuscenes` (or run
+  `./runme.sh link` if the 250 ms trainval tables need linking).
+- Checkpoints in `../models/`: `pillarnet0100_e20.pth`,
+  `pillarnet0128_e20.pth`, `pillarnet0200_e20.pth`,
+  `mural_pillarnet_0100_0128_0200_e20.pth`.
+- No stale GPU containers: `./study/preflight.sh`.
+
+### Clean slate (optional, for a completely fresh run)
+
+If old calibration JSONs/engines/sweeps exist, remove them first. Files written
+inside the container may be root-owned; run the cleanup as root (e.g. through a
+container) or `sudo` if `rm` reports permission denied.
 
 ```bash
-USE_DOCKER=1 PMODE=pmode_0002 ./runme.sh calib     # MURAL _m6_ timing JSONs
-USE_DOCKER=1 PMODE=pmode_0002 ./runme.sh plus      # action space/tables + bounds + tail_wcet + glue
-USE_DOCKER=1 PMODE=pmode_0002 ./runme.sh validate  # plus arm prediction check
-USE_DOCKER=1 PMODE=pmode_0002 DEADLINES=275,225,175,125,100,75 ./runme.sh sweep
+cd MURAL/tools
+./study/preflight.sh
+rm -f calib_files/*.json
+rm -rf ../trt_engines deploy_files/trt_engines deploy_files/onnx_files
+rm -rf study/sweep_m6 study/sweep_methods
+rm -f study/results_comparison.csv study/results_plot1.png study/results_plot2.png
+rm -rf ../output/nuscenes_models/mural_pillarnet_0100_0128_0200/default/eval \
+       ../output/nuscenes_models/pillarnet0100/default/eval \
+       ../output/nuscenes_models/pillarnet0128/default/eval \
+       ../output/nuscenes_models/pillarnet0200/default/eval \
+       ../output/nuscenes_models/pillarnet_multi/default/eval \
+       ../output/nuscenes_models/valo_pillarnet_0100/default/eval
+find . -maxdepth 1 -name 'eval_dict_*.json' -delete
 ```
 
-`./runme.sh validate` checks the plus arm by default; for the MURAL arm run
-`study/validate_ds.py --calib calib_files/mural_plus_mural_p0100_0128_0200_m6_pmode_0002.json --arm mural --frames 60`
-inside the same container image.
+### 1. MURAL (m6) and MURAL++
 
-### Comparison methods (PillarNet baselines, VALO, multi-baseline)
+```bash
+USE_DOCKER=1 PMODE=pmode_0002 ./runme.sh calib   # MURAL m6 per-resolution JSONs (375 frames, 6 res, builds tail engine)
+USE_DOCKER=1 PMODE=pmode_0002 ./runme.sh plus    # MURAL++ eligibility/tables/bounds/tail_wcet/glue (375 frames; builds dense stage engines)
+```
 
-A shell helper matching `runme.sh`’s container flags:
+`runme.sh plus` runs `study/calibrate_plus.py --per-scene 5` and writes
+`calib_files/mural_plus_mural_p0100_0128_0200_m6_pmode_0002.json`. Validate both
+arms:
+
+```bash
+USE_DOCKER=1 PMODE=pmode_0002 ./runme.sh validate
+```
+
+`validate` checks MURAL++ by default. For the MURAL arm run:
+
+```bash
+ROOT=$(cd ../.. && pwd)
+sg docker -c "docker run --rm --network host --runtime nvidia \
+  -e NUSC_SPLIT=trainval -e PMODE=pmode_0002 -e CALIBRATION=0 -e TILE_DROP=1 \
+  -e SINGLE_STREAM=1 -e SERIAL_GENBOX=1 -e SERIAL_FORECAST=1 -e OMP_NUM_THREADS=2 \
+  -e TAIL_TRT_DIR=/root/anytime/MURAL/trt_engines -e DENSE_TRT_DIR=/root/anytime/MURAL/trt_engines \
+  -e CUDA_CACHE_PATH=$HOME/.cuda-cache -e PYTHONUNBUFFERED=1 \
+  -v $ROOT:/root/anytime \
+  -v /var/lib/nvpmodel/status:/var/lib/nvpmodel/status --ipc=host \
+  -w /root/anytime/MURAL/tools mural:jp72-orin \
+  python3 -u study/validate_ds.py --calib calib_files/mural_plus_mural_p0100_0128_0200_m6_pmode_0002.json --arm mural --frames 60 --deadlines 275,225,175,125,100,75"
+```
+
+### 2. Comparison methods: PillarNet baselines and PillarNetVALO
+
+A matching container helper:
 
 ```bash
 run_docker() {
@@ -129,33 +191,41 @@ run_docker() {
     -v $ROOT:/root/anytime -v /var/lib/nvpmodel/status:/var/lib/nvpmodel/status \
     --ipc=host -w /root/anytime/MURAL/tools mural:jp72-orin python3 -u "$@")"
 }
-```
 
-Calibrate the five methods (outputs in `calib_files/` and TRT engines in
-`deploy_files/trt_engines/pmode_0002/`). PillarNet baselines use DCO (`OPTIMIZE_ATTR_CONVS: True`); the calibration manifest is 75 scenes x 5 =
-375 frames for all except VALO, which uses 75 scenes x 10 = 750 samples with one
-tile configuration per sample:
-
-```bash
 run_docker 1 study/calibrate_method.py --cfg cfgs/nuscenes_models/pillarnet0100.yaml --ckpt ../models/pillarnet0100_e20.pth
 run_docker 1 study/calibrate_method.py --cfg cfgs/nuscenes_models/pillarnet0128.yaml --ckpt ../models/pillarnet0128_e20.pth
 run_docker 1 study/calibrate_method.py --cfg cfgs/nuscenes_models/pillarnet0200.yaml --ckpt ../models/pillarnet0200_e20.pth
 run_docker 1 study/calibrate_method.py --cfg cfgs/nuscenes_models/valo_pillarnet_0100.yaml --ckpt ../models/pillarnet0100_e20.pth --method 5
 ```
 
-`PillarNetMultiBaseline` reuses the three `PillarNetOpt_p0{100,128,200}` JSONs
-and loads all three checkpoints; it needs no extra calibration file.
+This produces the three `PillarNetOpt_p0*_pmode_0002.json` JSONs (375 canonical
+frames, lower p99) and the VALO JSON (750 samples with cycling tile counts),
+plus the DCO/fused TRT engines under `deploy_files/trt_engines/pmode_0002/`
+and `trt_engines/`. `PillarNetMultiBaseline` reuses the three baseline JSONs and
+all three checkpoints; it needs no extra calibration file. `mural_m18` is not
+part of the current comparison.
 
-Run the comparison sweeps (resumable; rows are appended to
-`study/sweep_methods/rows.json`):
+### 3. Full-val sweeps
+
+MURAL vs MURAL++ (resumable; writes `study/sweep_m6/rows.json`):
 
 ```bash
+USE_DOCKER=1 PMODE=pmode_0002 DEADLINES=275,225,175,125,100,75 ./runme.sh sweep
+```
+
+Comparison methods (resumable; writes `study/sweep_methods/rows.json`):
+
+```bash
+cd MURAL/tools
 PMODE=pmode_0002 python3 -u study/sweep_methods.py --runner docker \
   --deadlines 275,225,175,125,100,75 \
   --methods pillarnet0100,pillarnet0128,pillarnet0200,pillarnetvalo,pillarnetmulti
 ```
 
-### Regenerating the CSV and plots
+Each run evaluates the full 5823-frame val split; runs with an existing
+`metrics_summary.json` are skipped. Expect several hours in total.
+
+### 4. Regenerate CSV and plots
 
 From `MURAL/tools/study` (needs `matplotlib`):
 
@@ -163,6 +233,12 @@ From `MURAL/tools/study` (needs `matplotlib`):
 python3 make_comparison.py
 ```
 
-This reads `sweep_m6/rows.json` and `sweep_methods/rows.json` and rewrites
-`results_comparison.csv`, `results_map_vs_deadline.png`, and
-`results_nds_vs_deadline.png`.
+This reads `sweep_m6/rows.json` and `sweep_methods/rows.json`, ignores
+`mural_m18`, writes `results_comparison.csv`, and writes the two grouped plots:
+
+- `results_plot1.png`: MURAL++, MURAL, PillarNetVALO, PillarNetMulti
+- `results_plot2.png`: MURAL++, PillarNetMulti, PillarNet-0.100,
+  PillarNet-0.128, PillarNet-0.200
+
+Each figure has mAP-vs-deadline and NDS-vs-deadline panels; MURAL++ is drawn on
+top with a thicker line and higher z-order.
