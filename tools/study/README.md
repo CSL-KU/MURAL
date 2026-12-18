@@ -75,13 +75,13 @@ densification suffix.
 
 Current scripts:
 - `calibrate_method.py` — built-in timing calibration for PillarNetOpt
-  baselines, PillarNetVALO and MURAL method 10.
+  baselines (DCO on), PillarNetVALO and MURAL method 18 (WS + DCO).
 - `calibrate_plus.py` — mural_plus eligibility, shape tables, canonical bounds,
   `tail_wcet`, and `glue_ms`.
 - `validate_ds.py` — prediction check for both arms.
 - `sweep_deadlines.py` — MURAL vs mural_plus deadline sweep.
 - `sweep_methods.py` — deadline sweep for PillarNet 0.100/0.128/0.200,
-  PillarNetVALO, MURAL method 10, and the three-baseline switching method.
+  PillarNetVALO, MURAL method 18 (WS + DCO), and the three-baseline switching method.
 
 Current result artifacts:
 - `sweep_m6/` — optimized MURAL / mural_plus full-val sweep (`rows.json`,
@@ -113,7 +113,7 @@ USE_DOCKER=1 PMODE=pmode_0002 DEADLINES=275,225,175,125,100,75 ./runme.sh sweep
 `study/validate_ds.py --calib calib_files/mural_plus_mural_p0100_0128_0200_m6_pmode_0002.json --arm mural --frames 60`
 inside the same container image.
 
-### Comparison methods (PillarNet baselines, VALO, MURAL m10, multi-baseline)
+### Comparison methods (PillarNet baselines, VALO, MURAL m18, multi-baseline)
 
 A shell helper matching `runme.sh`’s container flags:
 
@@ -132,14 +132,17 @@ run_docker() {
 ```
 
 Calibrate the five methods (outputs in `calib_files/` and TRT engines in
-`deploy_files/trt_engines/pmode_0002/`):
+`deploy_files/trt_engines/pmode_0002/`). PillarNet baselines and MURAL m18 use
+DCO (`OPTIMIZE_ATTR_CONVS: True`); the calibration manifest is 75 scenes x 5 =
+375 frames for all except VALO, which uses 75 scenes x 10 = 750 samples with one
+tile configuration per sample:
 
 ```bash
 run_docker 1 study/calibrate_method.py --cfg cfgs/nuscenes_models/pillarnet0100.yaml --ckpt ../models/pillarnet0100_e20.pth
 run_docker 1 study/calibrate_method.py --cfg cfgs/nuscenes_models/pillarnet0128.yaml --ckpt ../models/pillarnet0128_e20.pth
 run_docker 1 study/calibrate_method.py --cfg cfgs/nuscenes_models/pillarnet0200.yaml --ckpt ../models/pillarnet0200_e20.pth
 run_docker 1 study/calibrate_method.py --cfg cfgs/nuscenes_models/valo_pillarnet_0100.yaml --ckpt ../models/pillarnet0100_e20.pth --method 5
-TILE_DROP=0 run_docker 1 study/calibrate_method.py --cfg cfgs/nuscenes_models/mural_pillarnet_0100_0128_0200.yaml --ckpt ../models/mural_pillarnet_0100_0128_0200_e20.pth --method 10
+TILE_DROP=0 run_docker 1 study/calibrate_method.py --cfg cfgs/nuscenes_models/mural_pillarnet_0100_0128_0200.yaml --ckpt ../models/mural_pillarnet_0100_0128_0200_e20.pth --method 18
 ```
 
 `PillarNetMultiBaseline` reuses the three `PillarNetOpt_p0{100,128,200}` JSONs
@@ -151,7 +154,7 @@ Run the comparison sweeps (resumable; rows are appended to
 ```bash
 PMODE=pmode_0002 python3 -u study/sweep_methods.py --runner docker \
   --deadlines 275,225,175,125,100,75 \
-  --methods pillarnet0100,pillarnet0128,pillarnet0200,pillarnetvalo,mural_m10,pillarnetmulti
+  --methods pillarnet0100,pillarnet0128,pillarnet0200,pillarnetvalo,mural_m18,pillarnetmulti
 ```
 
 ### Regenerating the CSV and plots

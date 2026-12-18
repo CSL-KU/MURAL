@@ -15,10 +15,21 @@ docstrings (`mural_plus.py`, `tail_trt.py`, `dense_trt.py`).
 - Both arms load the **same** calibration JSON and the **same** tail engine;
   `MURAL_PLUS` only enables the suffix search.
 - Both arms use the same tile-drop rule and table (`TILE_DROP=1` by default).
+- Forecast stays serial (`SERIAL_FORECAST=1`) for all forecasting methods.
 - No safety margins, no guard constants, no fitted dense cost.
+- All p99 bounds use `method='lower'` (`tail_wcet`, tables, e2e, baselines).
+- Calibration manifest: 75 scenes x 5 = 375 frames for MURAL m6/plus, m18,
+  PillarNet 0.100/0.128/0.200; VALO uses 75 scenes x 10 = 750 samples with one
+  tile configuration per sample.
 - Bounds (`e2e_min_ms`, `e2e_p99_ms`) only from canonical full-range frames.
 - Validation compares the prediction with the time left from the scheduling
   point, not end-to-end.
+- DCO (`OPTIMIZE_ATTR_CONVS`) is enabled on MURAL method 6/plus, MURAL method
+  18 (WS + DCO), PillarNet baselines and PillarNetVALO.
+- Every MURAL method uses one dynamic-shape tail engine reused across all of
+  its resolutions (no per-resolution MURAL engines). The engine key includes
+  the graph signature (DCO/attr-conv mode, topk inclusion, shape profile) and
+  the pipeline weight digest.
 
 ## Cost model
 
@@ -50,6 +61,14 @@ pred(res, case) = vfe_pred(res, npoints)
   with the glue term set to zero.
 - `case` = merge point: `(1,2,3,4)`, `(2,3,4)`, `(3,4)`, `(4)`, or empty
   (all sparse = MURAL). Only suffixes are allowed.
+- Stages follow MURAL's grid-homogeneous split (`bb3d_layer_times`): stage 1 =
+  `conv1` + `conv2` stride conv; stage 2 = conv2 post BN/ReLU + conv2 residual
+  + `conv3` stride conv; stage 3 = conv3 post BN/ReLU + conv3 residual +
+  `conv4` stride conv; stage 4 = conv4 post BN/ReLU + conv4 residual +
+  `dense()`. A stage's operations consume one pillar grid level; the strided
+  conv at its end changes the pillar count for the next stage. Dense stages
+  mirror exactly this partition, so the sparse prefix and dense suffix meet at
+  the raw strided-conv output without double-counting any transition conv.
 
 Action space is an output of calibration: merge points whose stages are not
 faster when dense are dropped. Empty suffix is always kept.
@@ -190,9 +209,10 @@ Forecasting is enabled for both arms (`METHOD: 6`, `SERIAL_FORECAST=1`,
 - `calibrate_plus.py --canonical-only` computes glue in one pass against the
   newly measured `tail_wcet`.
 
-Calibration (M6, pmode_0002): action space unchanged `[sparse,(4,),(3,4)]`;
-`tail_wcet` 8.54–8.69 ms; `glue_ms` 1.25–3.69 ms; res0 minima
-96.2/93.5/97.3 ms and res5 minima 59.6/54.9/50.7 ms (sparse / `(4,)` / `(3,4)`).
+Calibration (M6, pmode_0002, shared 375-frame manifest, lower p99): action
+space unchanged `[sparse,(4,),(3,4)]`; `tail_wcet` 8.48–8.64 ms; `glue_ms`
+0.00–1.56 ms; res0 minima 95.2/92.4/96.2 ms and res5 minima 57.8/53.6/49.1 ms
+(sparse / `(4,)` / `(3,4)`).
 
 Validation (60 val frames × 6 deadlines, both arms):
 - absolute over-deadline: MURAL 29/360 (8.1 %), plus 6/360 (1.7 %).
@@ -204,15 +224,16 @@ Full-val M6 sweep (5823 frames, pmode_0002):
 | deadline (ms) | MURAL mAP / NDS | MURAL miss% | mural_plus mAP / NDS | plus miss% |
 |---:|---:|---:|---:|---:|
 | 275 | 0.5916 / 0.6709 | 0.00 | 0.5916 / 0.6709 | 0.00 |
-| 225 | 0.5914 / 0.6708 | 0.02 | 0.5915 / 0.6709 | 0.02 |
-| 175 | 0.5866 / 0.6673 | 0.14 | 0.5868 / 0.6677 | 0.22 |
-| 125 | 0.5544 / 0.6430 | 0.17 | 0.5640 / 0.6494 | 0.09 |
-| 100 | 0.4983 / 0.5980 | 0.29 | 0.5236 / 0.6202 | 0.05 |
-| 75 | 0.1090 / 0.3407 | 62.9 | 0.4161 / 0.5088 | 0.29 |
+| 225 | 0.5916 / 0.6709 | 0.00 | 0.5916 / 0.6709 | 0.00 |
+| 175 | 0.5871 / 0.6675 | 0.07 | 0.5894 / 0.6693 | 0.07 |
+| 125 | 0.5560 / 0.6440 | 0.15 | 0.5694 / 0.6530 | 0.07 |
+| 100 | 0.5041 / 0.6041 | 0.22 | 0.5256 / 0.6214 | 0.03 |
+| 75 | 0.0888 / 0.3289 | 68.4 | 0.4223 / 0.5185 | 0.05 |
 
-Current artifacts: `study/sweep_m6` (MURAL / mural_plus), 
-`study/sweep_methods` (PillarNet baselines, VALO, MURAL m10, multi-baseline),
-and `study/results_comparison.csv` plus the mAP/NDS deadline plots.
+Current artifacts: `study/sweep_m6` (MURAL / mural_plus),
+`study/sweep_methods` (PillarNet baselines, VALO, MURAL m18 WS+DCO,
+multi-baseline), and `study/results_comparison.csv` plus the mAP/NDS deadline
+plots.
 
 ## Notes / open items
 
@@ -222,5 +243,14 @@ and `study/results_comparison.csv` plus the mAP/NDS deadline plots.
 - Deadlines 75/80 ms are below the coarsest feasible minimum
   (~54 ms exec + ~50 ms preprocess/scheduling); the sweep set should be
   re-centered (e.g. 275, 225, 175, 150, 130, 110).
-- Legacy artefacts: `calib_files/*_m6_*.json` and the old per-resolution fused
-  engines are unused by the current path.
+- All comparison methods now run with DCO enabled: MURAL m6/m18, mural_plus,
+  PillarNet baselines, PillarNetVALO and PillarNetMultiBaseline.
+- Every MURAL method uses a single dynamic tail engine; per-resolution MURAL
+  engines are removed.
+- Calibration bounds use a shared 375-frame manifest (75 scenes x 5) and lower
+  p99 for all methods except VALO, which uses 75 scenes x 10 = 750 samples with
+  one tile configuration per sample.
+- Stage partition is MURAL's grid-homogeneous split: stage 1 = conv1 + conv2
+  stride conv; stage 2 = conv2 BN/ReLU + conv2 residual + conv3 stride conv;
+  stage 3 = conv3 BN/ReLU + conv3 residual + conv4 stride conv; stage 4 =
+  conv4 BN/ReLU + conv4 residual + dense.

@@ -49,6 +49,8 @@ class MURAL(Detector3DTemplate):
             return ("DS", "DCO", "FRC", "TD", "RE")
         elif method_num == 17:
             return ("DS", "DCO", "FRC")
+        elif method_num == 18:
+            return ("WS", "DCO")  # wcet scheduling + dense conv optimization
         else:
             return tuple()
 
@@ -726,7 +728,7 @@ class MURAL(Detector3DTemplate):
             batch_dict['resolution_idx'] = self.res_idx
 
             set_bn_resolution(self.res_aware_1d_batch_norms, self.res_idx)
-            if self.fused_convs_trt[self.res_idx] is None:
+            if self.tail_trt is None and self.fused_convs_trt[self.res_idx] is None:
                 set_bn_resolution(self.res_aware_2d_batch_norms, self.res_idx)
 
             if (not self.use_scripted_vfe) and self.traced_vfe[self.res_idx] is None:
@@ -960,25 +962,19 @@ class MURAL(Detector3DTemplate):
 
     # takes already sliced input
     def forward_eval_dense(self, conv_inp):
+        if self.tail_trt is not None:
+            out_dict = self.tail_trt(conv_inp, self.res_idx)
+            if self.dense_conv_opt_on:
+                return self.convert_trt_outputs(out_dict)
+            outputs = [out_dict[nm] for nm in self.opt_outp_names]
+            return self.dense_head.convert_out_to_pred_dicts(outputs), None
+
         if self.dense_conv_opt_on:
-            if self.tail_trt is not None:
-                out_dict = self.tail_trt(conv_inp, self.res_idx)
-                pred_dicts, topk_outputs = self.convert_trt_outputs(out_dict)
-            elif self.fused_convs_trt[self.res_idx] is not None:
-                self.trt_outputs[self.res_idx] = self.fused_convs_trt[self.res_idx](
-                        {'conv_inp': conv_inp}, self.trt_outputs[self.res_idx])
-                pred_dicts, topk_outputs = self.convert_trt_outputs(self.trt_outputs[self.res_idx])
-            else:
-                outputs = self.opt_dense_convs(conv_inp)
-                out_dict = {name:outp for name, outp in zip(self.opt_outp_names, outputs)}
-                pred_dicts, topk_outputs = self.convert_trt_outputs(out_dict)
+            outputs = self.opt_dense_convs(conv_inp)
+            out_dict = {name: outp for name, outp in zip(self.opt_outp_names, outputs)}
+            pred_dicts, topk_outputs = self.convert_trt_outputs(out_dict)
         else:
-            if self.fused_convs_trt[self.res_idx] is not None:
-                self.trt_outputs[self.res_idx] = self.fused_convs_trt[self.res_idx](
-                        {'conv_inp': conv_inp}, self.trt_outputs[self.res_idx])
-                outputs = [self.trt_outputs[self.res_idx][nm] for nm in self.opt_outp_names]
-            else:
-                outputs = self.opt_dense_convs(conv_inp)
+            outputs = self.opt_dense_convs(conv_inp)
             pred_dicts = self.dense_head.convert_out_to_pred_dicts(outputs)
             topk_outputs = None
 
@@ -1022,13 +1018,27 @@ class MURAL(Detector3DTemplate):
         grid_sz = fwd_data.size(2)
 
         # One engine for every resolution: dynamic H/W and res-aware BN inputs.
-        # The per-resolution path below stays for TAIL_TRT_SINGLE=0 (AB only).
-        if self.dense_conv_opt_on and self.use_tail_trt_single:
+        # Every MURAL method uses the single dynamic tail engine; the graph
+        # signature (DCO/attr-conv mode, topk inclusion, shape profile) is part
+        # of the engine key so DCO-on and DCO-off variants never collide.
+        if self.use_tail_trt_single:
             if self.tail_trt is None:
                 from ..backbones_3d.tail_trt import TailTRT
 
                 engine_dir = os.environ.get("TAIL_TRT_DIR") or os.path.abspath(
                     os.path.join(os.path.dirname(__file__), "../../../trt_engines")
+                )
+                num_obj = int(getattr(self.dense_head, "max_obj_per_sample", 192))
+                max_hw = int(self.backbone_3d.sparse_shape[0]) // 8
+                min_h = None if self.dense_conv_opt_on else 16
+                min_w = None if self.dense_conv_opt_on else 4
+                graph_sig = (
+                    f"{self.dettype}-dco{int(self.dense_conv_opt_on)}-"
+                    f"attr{int(bool(self.dense_head.optimize_attr_convs))}-"
+                    f"inorm{int(self.dense_conv_opt_on)}-"
+                    f"topk{int(self.dense_conv_opt_on)}-"
+                    f"h{min_h or 'auto'}-{max_hw}-w{min_w or 'auto'}-{max_hw}-"
+                    f"k{num_obj}"
                 )
                 self.tail_trt = TailTRT(
                     self.opt_dense_convs,
@@ -1037,7 +1047,10 @@ class MURAL(Detector3DTemplate):
                     max_grid=int(self.backbone_3d.sparse_shape[0]),
                     engine_dir=engine_dir,
                     tag=os.getenv("PMODE", "UNKNOWN_POWER_MODE"),
-                    num_obj=int(getattr(self.dense_head, "max_obj_per_sample", 192)),
+                    num_obj=num_obj,
+                    graph_sig=graph_sig,
+                    min_h=min_h,
+                    min_w=min_w,
                 )
                 print(self.tail_trt.describe())
             self.optimization_done[self.res_idx] = True
@@ -1145,6 +1158,8 @@ class MURAL(Detector3DTemplate):
         cur_res_idx = self.res_idx
         collect_calib_data = [False] * self.num_res
         calib_fnames = [""] * self.num_res
+        calib_indices = None
+        have_manifest = False
         for res_idx in range(self.num_res):
             self.res_idx = res_idx
             power_mode = os.getenv('PMODE', 'UNKNOWN_POWER_MODE')
@@ -1161,7 +1176,19 @@ class MURAL(Detector3DTemplate):
             super().calibrate(1)
 
             if collect_calib_data[res_idx]:
-                self.calibrators[res_idx].collect_data(calib_fnames[res_idx])
+                if not have_manifest:
+                    from ...utils.calib_manifest import per_scene_indices
+                    try:
+                        calib_indices, n_scenes = per_scene_indices(self.dataset, 5)
+                        print(f"Calibration manifest: {n_scenes} scenes x 5 = "
+                              f"{len(calib_indices)} frames")
+                    except Exception as e:
+                        print(f"WARNING: shared manifest unavailable ({e}); "
+                              f"using legacy frames")
+                        calib_indices = None
+                    have_manifest = True
+                self.calibrators[res_idx].collect_data(
+                    calib_fnames[res_idx], indices=calib_indices)
             self.calibration_off()
             self.sched_time_point_ms = 0
         self.clear_stats()

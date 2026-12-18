@@ -91,7 +91,7 @@ MODEL:
     DENSE_HEAD:
         NAME: CenterHeadInf
         CLASS_AGNOSTIC: False
-        OPTIMIZE_ATTR_CONVS: False
+        OPTIMIZE_ATTR_CONVS: True
         ENABLE_NORM_IN_ATTR_LAYERS: True
 
         CLASS_NAMES_EACH_HEAD: [

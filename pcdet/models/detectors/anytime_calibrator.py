@@ -201,7 +201,7 @@ class AnytimeCalibrator():
 
         def remove_noise(times, voxels):
             max_times = np.max(times, axis=1)
-            perc99 = np.percentile(max_times, 99)
+            perc99 = np.percentile(max_times, 99, method='lower')
             mask = (times < perc99)
             return np.expand_dims(times[mask], -1), np.expand_dims(voxels[mask], -1)
 
@@ -330,56 +330,60 @@ class AnytimeCalibrator():
         print('VOXEL_SIZE:', self.model.vfe.voxel_size)
         print('GRID SIZE:', self.model.vfe.grid_size)
 
-        num_samples = min(512, len(self.dataset))
+        from ...utils.calib_manifest import per_scene_indices
+        try:
+            idxs, n_scenes = per_scene_indices(self.dataset, 10)
+            print(f"VALO calibration manifest: {n_scenes} scenes x 10 = {len(idxs)} samples")
+        except Exception as e:
+            print(f"WARNING: shared manifest unavailable ({e}); using sequential frames")
+            idxs = list(range(min(750, len(self.dataset))))
+        num_samples = len(idxs)
         print('Number of samples:', num_samples)
 
         if not self.model.use_voxelnext:
             bb2d_time_data =  [list() for _ in range(self.bb2d_times_ms.shape[0])]
         dh_post_time_data = []
 
+        mark = {
+            k: len(self.model.add_dict[k])
+            for k in ('chosen_tiles_1', 'vfe_layer_times', 'vfe_point_nums',
+                      'bb3d_layer_times', 'bb3d_voxel_nums')
+        }
         gc.disable()
-        sample_idx, tile_num = 0, 1
-        while sample_idx < num_samples:
+        for sample_idx, dataset_idx in enumerate(idxs):
             time_begin = time.time()
-            print(f'Processing sample {sample_idx}-{sample_idx+5}', end='', flush=True)
-
-            # Enforce a number of tile
-            for i in range(5): # supports up to 45 tiles assuming number of samples is 240
-                if sample_idx < num_samples:
-                    self.chosen_tiles_calib = self.num_tiles if i == 0 else tile_num
-                    self.model([sample_idx])
-                    lbd = self.model.latest_batch_dict
-                    if not self.model.use_voxelnext:
-                        e1, e2 = lbd['bb2d_time_events']
-                        bb2d_time = e1.elapsed_time(e2)
-                        nt = get_num_tiles(lbd['chosen_tile_coords'])
-                        bb2d_time_data[nt].append(bb2d_time)
-                    e1, e2 = lbd['detheadpost_time_events']
-                    dh_post_time_data.append(e1.elapsed_time(e2))
-                    sample_idx += 1
-                    gc.collect()
-            tile_num = (tile_num % self.num_tiles) + 1
-
-            time_end = time.time()
-            #print(torch.cuda.memory_allocated() // 1024**2, "MB is being used by tensors.")
-            print(f' took {round(time_end-time_begin, 2)} seconds.')
+            # One tile configuration per sample, cycling through 1..num_tiles.
+            self.chosen_tiles_calib = 1 + (sample_idx % self.num_tiles)
+            self.model([int(dataset_idx)])
+            lbd = self.model.latest_batch_dict
+            if not self.model.use_voxelnext:
+                e1, e2 = lbd['bb2d_time_events']
+                bb2d_time = e1.elapsed_time(e2)
+                nt = get_num_tiles(lbd['chosen_tile_coords'])
+                bb2d_time_data[nt].append(bb2d_time)
+            e1, e2 = lbd['detheadpost_time_events']
+            dh_post_time_data.append(e1.elapsed_time(e2))
+            gc.collect()
+            if (sample_idx + 1) % 50 == 0:
+                print(f' processed {sample_idx + 1}/{num_samples} '
+                      f'({round(time.time() - time_begin, 2)} s)', flush=True)
         gc.enable()
 
         self.calib_data_dict = {
                 "version": 2,
-                "chosen_tile_coords": self.model.add_dict['chosen_tiles_1'][1:],
+                "chosen_tile_coords": self.model.add_dict['chosen_tiles_1'][mark['chosen_tiles_1']:],
                 "det_head_post_time_ms": dh_post_time_data,
         }
 
         if self.sched_vfe:
             self.calib_data_dict.update({
-                    "vfe_time_ms": self.model.add_dict['vfe_layer_times'][1:],
-                    "vfe_points": self.model.add_dict['vfe_point_nums'][1:]})
+                    "vfe_time_ms": self.model.add_dict['vfe_layer_times'][mark['vfe_layer_times']:],
+                    "vfe_points": self.model.add_dict['vfe_point_nums'][mark['vfe_point_nums']:]})
 
         if self.sched_bb3d:
             self.calib_data_dict.update({
-                    "bb3d_time_ms": self.model.add_dict['bb3d_layer_times'][1:],
-                    "bb3d_voxels": self.model.add_dict['bb3d_voxel_nums'][1:]})
+                    "bb3d_time_ms": self.model.add_dict['bb3d_layer_times'][mark['bb3d_layer_times']:],
+                    "bb3d_voxels": self.model.add_dict['bb3d_voxel_nums'][mark['bb3d_voxel_nums']:]})
 
         if not self.model.use_voxelnext:
             self.calib_data_dict["bb2d_time_ms"] = bb2d_time_data

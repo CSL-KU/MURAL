@@ -98,7 +98,10 @@ def densify(features, coords, grid: int, pad: int = 1, align: int = 1, full_grid
             if not clip:
                 raise RuntimeError(
                     f"active cells outside the fixed crop "
-                    f"y[{y0},{y0+h}) x[{x0},{x0+w})"
+                    f"y[{y0},{y0+h}) x[{x0},{x0+w}) grid={grid} "
+                    f"ys=[{int(ys.min())},{int(ys.max())}] "
+                    f"xs=[{int(xs.min())},{int(xs.max())}] "
+                    f"n_out={int((~inside).sum())}"
                 )
             # Tile drop: discard the cells in the dropped bins.
             ys, xs = ys[inside], xs[inside]
@@ -142,6 +145,20 @@ def _post_act(block, x, mask, origin, res_idx: int):
     return y * mask, mask, origin
 
 
+def _bn_relu_mask(block, x, mask, res_idx: int):
+    """BN+ReLU from the post-act block at the start of a MURAL stage."""
+    return torch.relu(_apply_bn(block[1], x, res_idx)) * mask
+
+
+def _stride_conv(conv, x, mask, origin):
+    """Final strided conv of a MURAL stage (no BN/ReLU; next stage owns those)."""
+    weight, bias = _conv2d_params(conv)
+    y = F.conv2d(x, weight, bias, stride=2, padding=1)
+    mask = (F.max_pool2d(mask, 3, 2, 1) > 0).to(mask.dtype)
+    origin = (origin[0] // 2, origin[1] // 2)
+    return y * mask, mask, origin
+
+
 def _blocks(blocks, x, mask, origin, res_idx: int):
     for block in blocks:
         identity = x
@@ -169,9 +186,11 @@ def dense_stage(
     full_grid: bool = True,
 ) -> Dict:
     """Run one sparse stage as dense convolutions (full grid or bounding box)."""
-    strided = stage_idx > 0
+    strided = stage_idx < 3
     align = 2 if strided else 1
-    grid_in = grid >> max(0, stage_idx - 1)
+    # MURAL stages: 1 starts at pillars, 2 at x_conv2 raw, 3 at x_conv3 raw,
+    # 4 at x_conv4 raw; each stage ends with the next stride conv except stage 4.
+    grid_in = grid >> stage_idx
 
     ev = [torch.cuda.Event(enable_timing=True) for _ in range(3)]
     ev[0].record()
@@ -182,10 +201,21 @@ def dense_stage(
 
     if stage_idx == 0:
         y, mask, origin = _blocks(backbone.conv1, dense, mask, origin, res_idx)
+        y, mask, origin = _stride_conv(backbone.conv2[0][0], y, mask, origin)
+    elif stage_idx == 1:
+        y = _bn_relu_mask(backbone.conv2[0], dense, mask, res_idx)
+        y, mask, origin = _blocks([backbone.conv2[1], backbone.conv2[2]],
+                                  y, mask, origin, res_idx)
+        y, mask, origin = _stride_conv(backbone.conv3[0][0], y, mask, origin)
+    elif stage_idx == 2:
+        y = _bn_relu_mask(backbone.conv3[0], dense, mask, res_idx)
+        y, mask, origin = _blocks([backbone.conv3[1], backbone.conv3[2]],
+                                  y, mask, origin, res_idx)
+        y, mask, origin = _stride_conv(backbone.conv4[0][0], y, mask, origin)
     else:
-        stage = getattr(backbone, f"conv{stage_idx + 1}")
-        y, mask, origin = _post_act(stage[0], dense, mask, origin, res_idx)
-        y, mask, origin = _blocks([stage[1], stage[2]], y, mask, origin, res_idx)
+        y = _bn_relu_mask(backbone.conv4[0], dense, mask, res_idx)
+        y, mask, origin = _blocks([backbone.conv4[1], backbone.conv4[2]],
+                                  y, mask, origin, res_idx)
     ev[2].record()
     torch.cuda.synchronize()
 
@@ -226,15 +256,23 @@ def dense_stage(
 
 def _stage_convs(backbone, stage_idx: int) -> List[Tuple[torch.nn.Module, int]]:
     if stage_idx == 0:
-        blocks = list(backbone.conv1)
-        return [
+        convs = [
             (m, 1)
-            for block in blocks
+            for block in list(backbone.conv1)
             for m in (block.conv1, block.conv2)
         ]
-    stage = getattr(backbone, f"conv{stage_idx + 1}")
-    convs = [(stage[0][0], _stride_of(stage[0][0]))]
+        convs.append((backbone.conv2[0][0], _stride_of(backbone.conv2[0][0])))
+        return convs
+    if stage_idx == 1:
+        stage, next_stage = backbone.conv2, backbone.conv3
+    elif stage_idx == 2:
+        stage, next_stage = backbone.conv3, backbone.conv4
+    else:
+        stage, next_stage = backbone.conv4, None
+    convs = []
     for block in (stage[1], stage[2]):
         convs.append((block.conv1, 1))
         convs.append((block.conv2, 1))
+    if next_stage is not None:
+        convs.append((next_stage[0][0], _stride_of(next_stage[0][0])))
     return convs

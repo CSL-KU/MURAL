@@ -19,23 +19,23 @@ LABELS = {
     "pillarnet0128": "PillarNet 0.128",
     "pillarnet0200": "PillarNet 0.200",
     "pillarnetvalo": "PillarNetVALO",
-    "mural_m10": "MURAL (m10)",
+    "mural_m18": "MURAL (m18, WS+DCO)",
     "pillarnetmulti": "PillarNetMultiBaseline",
 }
 ORDER = [
-    "mural_plus (m6)", "MURAL (m6)", "PillarNetVALO", "MURAL (m10)",
+    "mural_plus (m6)", "MURAL (m6)", "PillarNetVALO", "MURAL (m18, WS+DCO)",
     "PillarNet 0.100", "PillarNet 0.128", "PillarNet 0.200",
     "PillarNetMultiBaseline",
 ]
 COLORS = {
     "mural_plus (m6)": "#1f77b4", "MURAL (m6)": "#ff7f0e",
-    "PillarNetVALO": "#2ca02c", "MURAL (m10)": "#d62728",
+    "PillarNetVALO": "#2ca02c", "MURAL (m18, WS+DCO)": "#d62728",
     "PillarNet 0.100": "#9467bd", "PillarNet 0.128": "#8c564b",
     "PillarNet 0.200": "#e377c2", "PillarNetMultiBaseline": "#17becf",
 }
 MARKERS = {
     "mural_plus (m6)": "o", "MURAL (m6)": "s", "PillarNetVALO": "^",
-    "MURAL (m10)": "D", "PillarNet 0.100": "v", "PillarNet 0.128": "<",
+    "MURAL (m18, WS+DCO)": "D", "PillarNet 0.100": "v", "PillarNet 0.128": "<",
     "PillarNet 0.200": ">", "PillarNetMultiBaseline": "P",
 }
 

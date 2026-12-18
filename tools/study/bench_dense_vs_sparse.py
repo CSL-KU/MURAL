@@ -2,7 +2,8 @@
 """Compare sparse (spconv) vs dense emulation for each sparse backbone stage.
 
 For every selected frame and every pillar resolution of the MURAL model, the
-four stages of ``PillarRes18BackBone8x`` are executed twice on the same input:
+four MURAL stages of ``PillarRes18BackBone8x`` (each ending at a stride-2
+transition, matching ``bb3d_layer_times``) are executed twice on the same input:
 
   * sparse: the original spconv modules (timed with CUDA events)
   * dense: 3x3 dense convolutions over the active bounding box with the active
@@ -58,7 +59,7 @@ from pcdet.models.detectors.mural_utils import (  # noqa: E402
     set_bn_resolution,
 )
 from pcdet.utils import common_utils  # noqa: E402
-from pcdet.utils.spconv_utils import spconv  # noqa: E402
+from pcdet.utils.spconv_utils import replace_feature, spconv  # noqa: E402
 
 STAGES = 4
 
@@ -108,8 +109,21 @@ def load_points(model, dataset, index):
     return points, batch["metadata"][0]["token"]
 
 
+def _post_bn_relu(block, x):
+    x = replace_feature(x, block[1](x.features))
+    x = replace_feature(x, block[2](x.features))
+    return x
+
+
 def run_sparse_capture(backbone, features, coords, grid):
-    """Run conv1..conv4 with spconv, returning stage inputs/outputs/times."""
+    """Run the MURAL grid-homogeneous sparse stages.
+
+    Stage boundaries match ``MuralCalibrator`` / ``bb3d_layer_times``:
+      1: conv1 + conv2 stride conv (raw output)
+      2: conv2 BN/ReLU + conv2 residual blocks + conv3 stride conv
+      3: conv3 BN/ReLU + conv3 residual blocks + conv4 stride conv
+      4: conv4 BN/ReLU + conv4 residual blocks + dense()
+    """
     x = spconv.SparseConvTensor(
         features=features, indices=coords.int(), spatial_shape=[grid, grid], batch_size=1
     )
@@ -117,23 +131,30 @@ def run_sparse_capture(backbone, features, coords, grid):
     events[0].record()
 
     x1 = _gpu_blocks(backbone.conv1, x)
+    x2_raw = backbone.conv2[0][0](x1)
     events[1].record()
-    x2 = _gpu_post_act(backbone.conv2[0], x1)
+
+    x2 = _post_bn_relu(backbone.conv2[0], x2_raw)
     x2 = _gpu_blocks([backbone.conv2[1], backbone.conv2[2]], x2)
+    x3_raw = backbone.conv3[0][0](x2)
     events[2].record()
-    x3 = _gpu_post_act(backbone.conv3[0], x2)
+
+    x3 = _post_bn_relu(backbone.conv3[0], x3_raw)
     x3 = _gpu_blocks([backbone.conv3[1], backbone.conv3[2]], x3)
+    x4_raw = backbone.conv4[0][0](x3)
     events[3].record()
-    x4 = _gpu_post_act(backbone.conv4[0], x3)
+
+    x4 = _post_bn_relu(backbone.conv4[0], x4_raw)
     x4 = _gpu_blocks([backbone.conv4[1], backbone.conv4[2]], x4)
+    x4_dense = x4.dense()
     events[4].record()
     torch.cuda.synchronize()
 
-    outs = (x1, x2, x3, x4)
+    raw = (x2_raw, x3_raw, x4_raw, x4)
     times = [events[i].elapsed_time(events[i + 1]) for i in range(STAGES)]
     inputs = [(features, coords)]
     outputs = []
-    for i, xx in enumerate(outs):
+    for i, xx in enumerate(raw):
         outputs.append((xx.features.detach(), xx.indices.detach()))
         if i < STAGES - 1:
             inputs.append((xx.features.detach(), xx.indices.detach()))

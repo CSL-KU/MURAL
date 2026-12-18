@@ -37,7 +37,7 @@ MIN_HW = 16
 
 # Engine graph version; bump when the exported graph/interface changes so that
 # stale serialized engines are not reused.
-_ENGINE_TAG = "2in"
+_ENGINE_TAG = "mural4"
 
 
 # ---------------------------------------------------------------------------
@@ -90,11 +90,17 @@ class DenseStageNet(torch.nn.Module):
 
 
 def _stage_spec(backbone, stage_idx: int):
-    """Return (ops, convs, bn_channels) mirroring ``dense_emulate``."""
+    """Return (ops, convs, bn_channels) mirroring ``dense_emulate``.
+
+    Stages follow MURAL's grid-homogeneous split:
+      0: conv1 blocks + conv2 stride conv (no BN/ReLU)
+      1: conv2 post BN/ReLU + conv2 residual blocks + conv3 stride conv
+      2: conv3 post BN/ReLU + conv3 residual blocks + conv4 stride conv
+      3: conv4 post BN/ReLU + conv4 residual blocks (no stride)
+    """
     ops: List[Tuple] = []
     convs: List[Tuple[torch.Tensor, torch.Tensor]] = []
     bn_channels: List[int] = []
-    pending_relu = False
 
     def add_conv(module, stride):
         w = module.weight.detach().permute(0, 3, 1, 2).contiguous()
@@ -124,20 +130,33 @@ def _stage_spec(backbone, stage_idx: int):
         ops.append(("relu",))
         ops.append(("mask",))
 
+    def add_stage_stride(conv):
+        add_conv(conv, 2)
+        ops.append(("poolmask",))
+        ops.append(("mask",))
+
+    def add_stage_start_bn(bn_module):
+        add_bn(bn_module)
+        ops.append(("relu",))
+        ops.append(("mask",))
+
     if stage_idx == 0:
         for block in backbone.conv1:
             add_block(block)
+        add_stage_stride(backbone.conv2[0][0])
+    elif stage_idx == 1:
+        add_stage_start_bn(backbone.conv2[0][1])
+        for block in (backbone.conv2[1], backbone.conv2[2]):
+            add_block(block)
+        add_stage_stride(backbone.conv3[0][0])
+    elif stage_idx == 2:
+        add_stage_start_bn(backbone.conv3[0][1])
+        for block in (backbone.conv3[1], backbone.conv3[2]):
+            add_block(block)
+        add_stage_stride(backbone.conv4[0][0])
     else:
-        stage = getattr(backbone, f"conv{stage_idx + 1}")
-        post = stage[0]
-        stride = 2 if type(post[0]).__name__.startswith("SparseConv") else 1
-        add_conv(post[0], stride)
-        add_bn(post[1])
-        ops.append(("relu",))
-        if stride == 2:
-            ops.append(("poolmask",))
-        ops.append(("mask",))
-        for block in (stage[1], stage[2]):
+        add_stage_start_bn(backbone.conv4[0][1])
+        for block in (backbone.conv4[1], backbone.conv4[2]):
             add_block(block)
 
     return ops, convs, bn_channels
@@ -156,10 +175,17 @@ def _bn_modules(backbone, stage_idx: int):
     if stage_idx == 0:
         for block in backbone.conv1:
             modules += [block.bn1, block.bn2]
+    elif stage_idx == 1:
+        modules.append(backbone.conv2[0][1])
+        for block in (backbone.conv2[1], backbone.conv2[2]):
+            modules += [block.bn1, block.bn2]
+    elif stage_idx == 2:
+        modules.append(backbone.conv3[0][1])
+        for block in (backbone.conv3[1], backbone.conv3[2]):
+            modules += [block.bn1, block.bn2]
     else:
-        stage = getattr(backbone, f"conv{stage_idx + 1}")
-        modules.append(stage[0][1])
-        for block in (stage[1], stage[2]):
+        modules.append(backbone.conv4[0][1])
+        for block in (backbone.conv4[1], backbone.conv4[2]):
             modules += [block.bn1, block.bn2]
     return modules
 

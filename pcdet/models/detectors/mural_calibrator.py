@@ -213,7 +213,7 @@ class MURALCalibrator():
         num_voxels, bb3d_times, num_points, vfe_times = self.get_calib_data_arranged()
 
         #print(vfe_times)
-        perc99 = np.percentile(vfe_times, 99)
+        perc99 = np.percentile(vfe_times, 99, method='lower')
         mask = (vfe_times < perc99)
         vfe_times, num_points = vfe_times[mask], num_points[mask]
 
@@ -273,7 +273,7 @@ class MURALCalibrator():
 
         self.dense_ops_times_dict = self.calib_data_dict['dense_ops_ms_dict']
         for sz, latency in self.dense_ops_times_dict.items():
-            latency99perc = np.percentile(latency, 99)
+            latency99perc = np.percentile(latency, 99, method='lower')
             self.dense_ops_times_ms[int(sz)//self.dense_inp_slice_sz - 1] = latency99perc
 
         self.postprocess_wcet_ms = np.percentile(self.calib_data_dict['postprocess_times_ms'], 90)
@@ -289,11 +289,23 @@ class MURALCalibrator():
             self.e2e_wcet_ms = perc99_
             self.e2e_min_ms = min_
 
-    def collect_data(self, fname="calib_data.json"):
+    def collect_data(self, fname="calib_data.json", indices=None):
+        """Collect timing data.
+
+        ``indices`` selects an explicit dataset manifest (the shared 375-frame
+        calibration set). When given, every frame is a canonical full-range
+        frame, so bounds and regression fits use the exact same frames across
+        methods. When omitted, the legacy sequential 512-frame alternating
+        canonical/augmented loop is kept for development.
+        """
         print('Calibration starting...')
         pc_range = self.model.filter_pc_range.cpu().numpy()
 
-        num_samples = min(len(self.dataset), 512)
+        if indices is not None:
+            indices = [int(i) for i in indices]
+            num_samples = len(indices)
+        else:
+            num_samples = min(len(self.dataset), 512)
         print('Number of samples:', num_samples)
 
         preprocess_ms_arr = np.empty(num_samples, dtype=np.float32)
@@ -330,16 +342,23 @@ class MURALCalibrator():
             # regression fits. Only canonical frames define the scheduling
             # bounds (e2e min / wcet), because squeezed or duplicated inputs are
             # not representative of deployment frames.
-            canonical = (sample_idx % 4 == 0)
-            if canonical:
+            if indices is not None:
+                dataset_idx = indices[sample_idx]
+                canonical = True
                 self.repeat_points = 1
                 self.model.calib_pc_range[3] = float(pc_range[3])
             else:
-                self.repeat_points = sample_idx % 4
-                squeeze_amount_meters = sample_idx % int(pc_xwidth*0.5)
-                self.model.calib_pc_range[3] = float(pc_range[3]) - squeeze_amount_meters
+                dataset_idx = sample_idx
+                canonical = (sample_idx % 4 == 0)
+                if canonical:
+                    self.repeat_points = 1
+                    self.model.calib_pc_range[3] = float(pc_range[3])
+                else:
+                    self.repeat_points = sample_idx % 4
+                    squeeze_amount_meters = sample_idx % int(pc_xwidth*0.5)
+                    self.model.calib_pc_range[3] = float(pc_range[3]) - squeeze_amount_meters
 
-            self.model([sample_idx])
+            self.model([dataset_idx])
 
             lbd = self.model.latest_batch_dict
 

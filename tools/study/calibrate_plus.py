@@ -119,27 +119,9 @@ def build_ds(suffix_dict, tail_dict, tail_wcet):
 
 
 def per_scene_indices(dataset, cfg, per_scene: int):
-    from nuscenes.nuscenes import NuScenes
-
-    dataroot = os.path.join(cfg.DATA_CONFIG.DATA_PATH, cfg.DATA_CONFIG.VERSION)
-    nusc = NuScenes(version=cfg.DATA_CONFIG.VERSION, dataroot=dataroot, verbose=False)
-    scene_name = {s["token"]: s["name"] for s in nusc.scene}
-    sample_scene = {s["token"]: scene_name[s["scene_token"]] for s in nusc.sample}
-    groups = defaultdict(list)
-    for idx, info in enumerate(dataset.infos):
-        groups[sample_scene[info["token"]]].append(idx)
-    picked = []
-    for scene in sorted(
-        groups, key=lambda sc: min(dataset.infos[i]["timestamp"] for i in groups[sc])
-    ):
-        g = sorted(groups[scene], key=lambda i: dataset.infos[i]["timestamp"])
-        k = per_scene
-        picks = (
-            [g[round(j * (len(g) - 1) / (k - 1))] for j in range(k)]
-            if k > 1 else [g[len(g) // 2]]
-        )
-        picked.extend(sorted(set(picks)))
-    return np.array(picked), len(groups)
+    """Shared calibration manifest (75 scenes x per-scene frames)."""
+    from pcdet.utils.calib_manifest import per_scene_indices as _impl
+    return _impl(dataset, per_scene)
 
 
 def timed(fn, warm: int, reps: int, ev):
@@ -194,9 +176,10 @@ def main():
     # 0-based stage s consumes grid >> max(0, s-1) (conv1 is stride 1).
     regressions_ok = load_regressions(model)
 
+    # MURAL stage index s (0-based) consumes grid >> s.
     trt_stages = make_dense_trt_stages(
         bb, bb.dense_trt_dir,
-        {s: gmax >> max(0, s - 1) for s in range(NUM_STAGES)},
+        {s: gmax >> s for s in range(NUM_STAGES)},
     )
 
     idxs, n_scenes = per_scene_indices(dataset, cfg, args.per_scene)
@@ -266,22 +249,37 @@ def main():
                     inputs, _, sparse_ms = run_sparse_capture(bb, feats, coords, grid)
                 for st in range(NUM_STAGES):
                     x_in, c_in = inputs[st]
-                    dx, dm, _ = densify(
-                        x_in, c_in, grid >> max(0, st - 1),
-                        pad=1, align=2, round_to=8,
+                    align = 2 if st < 3 else 1
+                    dx, dm, origin = densify(
+                        x_in, c_in, grid >> st,
+                        pad=1, align=align, round_to=8,
                     )
                     hh, ww = dx.shape[2], dx.shape[3]
                     if hh < MIN_HW or ww < MIN_HW:
                         pad = (0, max(0, MIN_HW - ww), 0, max(0, MIN_HW - hh))
                         dx, dm = F.pad(dx, pad), F.pad(dm, pad)
                     params = collect_bn_params(bb, st, res)
-                    with torch.no_grad():
-                        dense_ms = timed(
-                            lambda st=st, dx=dx, dm=dm, params=params: trt_stages[st](
-                                dx, dm, params
-                            ),
-                            2, args.elig_iters, ev,
+                    oy, ox = origin
+                    full_grid = grid >> 3
+
+                    def _dense_call(st=st, dx=dx, dm=dm, params=params,
+                                    oy=oy, ox=ox, full_grid=full_grid):
+                        out = trt_stages[st](dx, dm, params)
+                        if st != 3:
+                            return out
+                        feat, _mask = out
+                        full = torch.zeros(
+                            (1, feat.shape[1], full_grid, full_grid),
+                            device=feat.device, dtype=feat.dtype,
                         )
+                        h2, w2 = feat.shape[2], feat.shape[3]
+                        y0 = min(max(0, oy), max(0, full_grid - h2))
+                        x0 = min(max(0, ox), max(0, full_grid - w2))
+                        full[:, :, y0:y0 + h2, x0:x0 + w2] = feat
+                        return full
+
+                    with torch.no_grad():
+                        dense_ms = timed(_dense_call, 2, args.elig_iters, ev)
                     rec = stage_records.setdefault(
                         (res, st + 1), {"sparse": [], "dense": []}
                     )
@@ -312,9 +310,12 @@ def main():
         print("\nshape tables for merge points:", firsts)
         suffix_ms = {}
         for first in firsts:
-            max_entry = gmax >> max(0, first - 2)
+            # Stage s input lattice is gmax >> (s-1); input channels are
+            # x_conv<s> (stage 1 pillars=32, stage 2 x_conv2=64,
+            # stage 3 x_conv3=128, stage 4 x_conv4=256).
+            max_entry = gmax >> max(0, first - 1)
             sizes = list(range(16, max_entry + 1, args.table_step))
-            cin = int(bb.backbone_channels[f"x_conv{max(1, first - 1)}"])
+            cin = int(bb.backbone_channels[f"x_conv{max(1, first)}"])
             bb.dense_from_stage = first
             bb.prepare_dense_stages()
             table = []
@@ -339,7 +340,7 @@ def main():
                             lambda: bb.dense_tail(fake, 1.0, 0, crop=(0, 0, h, w)),
                             args.table_warm, args.table_reps, ev,
                         )
-                    row.append(float(np.percentile(ts, args.pc)))
+                    row.append(float(np.percentile(ts, args.pc, method='lower')))
                 table.append(row)
             suffix_ms[first] = {"sizes": sizes, "ms": table}
             print(f"  merge {first}: {len(sizes)}x{len(sizes)} cells, "
@@ -364,7 +365,7 @@ def main():
                 with torch.no_grad():
                     ts = timed(lambda: model.tail_trt(x, 0),
                                args.table_warm, args.table_reps, ev)
-                row.append(float(np.percentile(ts, args.pc)))
+                row.append(float(np.percentile(ts, args.pc, method='lower')))
             tail_rows.append(row)
             print(f"  H={H:3d}: W=4..{H} done")
 
@@ -423,7 +424,7 @@ def main():
     os.environ.pop("FIXED_SUFFIX", None)
 
     tail_wcet_p99 = {
-        r: float(np.percentile(v, args.pc)) for r, v in tail_wcet.items()
+        r: float(np.percentile(v, args.pc, method='lower')) for r, v in tail_wcet.items()
     }
     for res, ts_med, pred_base in frame_recs:
         resid[res].append(ts_med - (pred_base + tail_wcet_p99.get(res, 0.0)))
@@ -432,13 +433,15 @@ def main():
         spaces=spaces,
         eligibility=elig,
         e2e_min_ms={k: float(np.min(v)) for k, v in e2e.items()},
-        e2e_p99_ms={k: float(np.percentile(v, args.pc)) for k, v in e2e.items()},
+        e2e_p99_ms={k: float(np.percentile(v, args.pc, method='lower')) for k, v in e2e.items()},
         meta={
             "ckpt": os.path.abspath(args.ckpt),
             "pmode": os.environ.get("PMODE", "unknown"),
             "scenes": int(n_scenes),
             "frames": int(len(idxs)),
             "percentile": args.pc,
+            "percentile_method": "lower",
+            "stage_definition": "mural_grid_groups: stage ends at strided conv",
             "created": datetime.datetime.now().isoformat(timespec="seconds"),
             "torch": torch.__version__,
             "protocol": "canonical full-range frames; tables synthetic fully occupied",
@@ -452,7 +455,7 @@ def main():
         out["suffix_ms"] = {str(k): v for k, v in suffix_ms.items()}
         out["tail_ms"] = {"h": hs, "w": ws, "ms": tail_rows}
     out["tail_wcet_ms"] = {str(r): v for r, v in tail_wcet_p99.items()}
-    glue = {r: max(0.0, float(np.percentile(v, args.pc)))
+    glue = {r: max(0.0, float(np.percentile(v, args.pc, method='lower')))
             for r, v in resid.items() if v}
     out["glue_ms"] = {str(r): v for r, v in glue.items()}
     print("glue (p99 act-pred):", {r: round(v, 1) for r, v in glue.items()})

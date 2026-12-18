@@ -47,6 +47,12 @@ _ENGINE_TAG = "dynhw3"
 def _digest(module: torch.nn.Module) -> str:
     digest = hashlib.sha1()
     for name, tensor in sorted(module.state_dict().items()):
+        # ResAwareBatchNorm2d keeps a ``cur_layer`` reference (a registered
+        # submodule alias of layers[i]); it depends on which resolution was
+        # used last, not on the weights. Exclude it so the engine key is stable
+        # across resolutions.
+        if ".cur_layer." in name or name.endswith(".cur_layer"):
+            continue
         digest.update(name.encode())
         digest.update(str(tuple(tensor.shape)).encode())
         digest.update(tensor.detach().cpu().contiguous().numpy().tobytes())
@@ -122,19 +128,26 @@ class TailTRT:
         engine_dir: str,
         tag: str = "",
         num_obj: int = 192,
+        graph_sig: str = "",
+        min_h: Optional[int] = None,
+        min_w: Optional[int] = None,
+        max_h: Optional[int] = None,
+        max_w: Optional[int] = None,
     ):
         self.pipeline = pipeline
         self.outp_names = list(outp_names)
         self.cin = int(cin)
-        self.max_h = int(max_grid) // 8
-        self.max_w = int(max_grid) // 8
+        self.max_h = int(max_h if max_h is not None else int(max_grid) // 8)
+        self.max_w = int(max_w if max_w is not None else int(max_grid) // 8)
         # The fixed-K topk needs at least K cells in the heatmap, which has the
         # same spatial size as the tail input. Build the minimum profile so this
         # holds for the smallest real shape (H_min x 1 bin).
-        self.min_h = max(_MIN_H, -(-int(num_obj) // _MIN_W))
-        self.min_w = _MIN_W
+        self.min_h = int(min_h if min_h is not None
+                         else max(_MIN_H, -(-int(num_obj) // _MIN_W)))
+        self.min_w = int(min_w if min_w is not None else _MIN_W)
         self.engine_dir = engine_dir
         self.tag = tag
+        self.graph_sig = graph_sig
 
         self.bns: List[ResAwareBatchNorm2d] = []
         self._params: Dict[int, List[torch.Tensor]] = {}
@@ -149,8 +162,10 @@ class TailTRT:
     # ------------------------------------------------------------------ build
     def _load_or_build(self):
         os.makedirs(self.engine_dir, exist_ok=True)
+        sig = f"_{self.graph_sig}" if self.graph_sig else ""
         path = os.path.join(
-            self.engine_dir, f"tail_{_ENGINE_TAG}_{self.tag}_{_digest(self.pipeline)}.engine"
+            self.engine_dir,
+            f"tail_{_ENGINE_TAG}_{self.tag}{sig}_{_digest(self.pipeline)}.engine",
         )
         self.path = path
         trt.init_libnvinfer_plugins(None, "")
@@ -276,5 +291,6 @@ class TailTRT:
         return (
             f"tail engine {os.path.basename(self.path)}: "
             f"{len(self.bns)} res-aware BNs, H {self.min_h}..{self.max_h}, "
-            f"W {self.min_w}..{self.max_w}, {len(self.outp_names)} outputs"
+            f"W {self.min_w}..{self.max_w}, {len(self.outp_names)} outputs, "
+            f"graph={self.graph_sig or 'default'}"
         )

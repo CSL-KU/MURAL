@@ -46,11 +46,11 @@ METHODS = {
         "method": 5,
         "tile_drop": None,
     },
-    "mural_m10": {
+    "mural_m18": {
         "cfg": "cfgs/nuscenes_models/mural_pillarnet_0100_0128_0200.yaml",
         "ckpt": "../models/mural_pillarnet_0100_0128_0200_e20.pth",
         "cfg_tag": "mural_pillarnet_0100_0128_0200",
-        "method": 10,
+        "method": 18,
         "tile_drop": "0",
     },
     "pillarnetmulti": {
@@ -171,7 +171,7 @@ def collect(deadline_ms: int, method: str, out_dir: str) -> dict:
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--deadlines", default="275,225,175,125,100,75")
-    p.add_argument("--methods", default="pillarnet0100,pillarnet0128,pillarnet0200,pillarnetvalo,mural_m10")
+    p.add_argument("--methods", default="pillarnet0100,pillarnet0128,pillarnet0200,pillarnetvalo,mural_m18,pillarnetmulti")
     p.add_argument("--out", default=f"{REPO_ROOT}/MURAL/tools/study/sweep_methods")
     p.add_argument("--runner", choices=["direct", "docker"], default="docker")
     p.add_argument("--image", default="mural:jp72-orin")

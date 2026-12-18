@@ -3,9 +3,11 @@
 MURAL runs a sparse 3D backbone at a pillar resolution chosen to meet a deadline.
 The deep sparse stages can instead run as dense (TensorRT) convolutions on the
 bounding box of the active pillars; the output is numerically identical (see
-tools/study/FINDINGS_dense_vs_sparse.md). Whether that is faster depends on the
-stage, the crop size, the resolution and the platform, so the action space is an
-*output of calibration*:
+tools/study/FINDINGS_dense_vs_sparse.md). Stages are MURAL's grid-homogeneous
+groups (each stage ends at a stride-2 transition, so all operations in a stage
+consume the same pillar count; see PillarRes18BackBone8x.forward_up_to_dense).
+Whether a stage is faster dense depends on the stage, crop size, resolution and
+platform, so the action space is an *output of calibration*:
 
     eligible(r, s) = dense is faster often enough at resolution r
     action_space(r) = { () }                          # all sparse
@@ -84,18 +86,24 @@ class SampleBox:
         aligned/rounded so every downstream division is exact. It is a superset
         of the active cells, so zero padding outside is exact.
         """
-        # conv1 is stride 1; conv2..4 each start with a stride-2 conv, so the
-        # lattice entering stage `first` is grid >> max(0, first-2). This must
-        # match PillarRes18BackBone8x.dense_tail exactly.
-        k = max(0, first - 2)
-        n = NUM_STAGES + 1 - first
+        # MURAL stages end at the strided conv:
+        #   stage 1 = conv1 + conv2 stride conv, output lattice grid/2
+        #   stage 2 ends at conv3 stride conv, output grid/4
+        #   stage 3 ends at conv4 stride conv, output grid/8
+        #   stage 4 = conv4 residual + dense, output grid/8
+        # Input lattice entering stage `first` is grid >> (first-1); the
+        # suffix has max(0, 4-first) remaining stride-2 transitions.
+        k = max(0, first - 1)
+        n = max(0, NUM_STAGES - first)
         pad = 1 << n
         g = self.grid >> k
 
         y0 = (self.y0 >> k) - pad
         x0 = (self.x0 >> k) - pad
-        y1 = ((self.y1 + 1) >> k) + pad
-        x1 = ((self.x1 + 1) >> k) + pad
+        # Repeated stride-2 convs with padding=1 can push the maximum active
+        # coordinate up to ceil(max / 2^k), not floor((max+1)/2^k).
+        y1 = ((self.y1 + (1 << k) - 1) >> k) + pad
+        x1 = ((self.x1 + (1 << k) - 1) >> k) + pad
 
         # The origin must be aligned to the strided stages (``pad``); aligning
         # it to 8 as well keeps the clamped size a multiple of 8, which is the
@@ -110,8 +118,14 @@ class SampleBox:
         x0 = min(x0, max(0, g - 16))
         y1 = min(g, y1)
         x1 = min(g, x1)
-        h = min(g - y0, ((y1 - y0 + 7) // 8) * 8)
-        w = min(g - x0, ((x1 - x0 + 7) // 8) * 8)
+        # Coarse stage-4 lattices (grid/8) can be non-multiples of 8 (e.g.
+        # 928/8 = 116). Round the crop up to the 8-cell table grid and let
+        # densify/paste pad outside the grid with zeros.
+        h = max(0, ((y1 - y0 + 7) // 8) * 8)
+        w = max(0, ((x1 - x0 + 7) // 8) * 8)
+        if g >= 16:
+            h = max(16, h)
+            w = max(16, w)
         assert h % 8 == 0 and w % 8 == 0, (h, w)
         return y0, x0, h, w
 
@@ -190,7 +204,7 @@ def wcet(values: Iterable[float], pct: float = 99.0) -> float:
     v = np.asarray(list(values), dtype=np.float64)
     if v.size == 0:
         return float("inf")
-    return float(np.percentile(v, pct))
+    return float(np.percentile(v, pct, method='lower'))
 
 
 def compute_eligibility(

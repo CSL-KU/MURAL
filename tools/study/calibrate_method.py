@@ -2,9 +2,9 @@
 """Run a detector's built-in timing calibration for one config/checkpoint.
 
 Used for the added comparison methods:
-  PillarNet 0.100/0.128/0.200 (PillarNetOpt, MURALCalibrator)
+  PillarNet 0.100/0.128/0.200 (PillarNetOpt, MURALCalibrator, DCO on)
   PillarNetVALO (AnytimeTemplateV2/AnytimeCalibrator, METHOD 5)
-  MURAL METHOD 10 (MURALCalibrator, WCET scheduling)
+  MURAL METHOD 18 (WS + DCO, MURALCalibrator, WCET scheduling)
 
 Run from MURAL/tools with CALIBRATION=1 NUSC_SPLIT=trainval PMODE=pmode_0002.
 """
