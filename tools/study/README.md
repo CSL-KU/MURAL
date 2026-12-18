@@ -113,15 +113,76 @@ serial forecasting, and lower-p99 bounds. Calibration bounds use 75 scenes x 5
 samples with one cycling tile configuration per sample. TRT engines are built
 automatically on first use; engines are fp32 dynamic-shape pmode-specific.
 
-### Prerequisites
+### Prerequisites (verify once before starting)
 
-- Container image `mural:jp72-orin` and working `sg docker` access.
-- nuScenes val/train infos and data linked under `../data/nuscenes` (or run
-  `./runme.sh link` if the 250 ms trainval tables need linking).
-- Checkpoints in `../models/`: `pillarnet0100_e20.pth`,
-  `pillarnet0128_e20.pth`, `pillarnet0200_e20.pth`,
-  `mural_pillarnet_0100_0128_0200_e20.pth`.
-- No stale GPU containers: `./study/preflight.sh`.
+Run the following from `MURAL/tools`. `ROOT` is the mounted repository root
+(`/root/anytime` inside the container).
+
+```bash
+cd MURAL/tools
+ROOT=$(cd ../.. && pwd)
+```
+
+1. **Docker image and GPU access.** Verify the image exists and that the
+   container can see the Orin GPU:
+
+```bash
+sg docker -c 'docker image inspect mural:jp72-orin >/dev/null && echo "image OK"'
+sg docker -c "docker run --rm --runtime nvidia --network host \
+  -v $ROOT:/root/anytime -w /root/anytime/MURAL/tools mural:jp72-orin \
+  python3 -c 'import torch; print("cuda:", torch.cuda.is_available())'"
+```
+
+Expected: `image OK` and `cuda: True`. If `sg docker` fails, fix Docker group
+permissions (or prefix commands with `sudo`) before continuing.
+
+2. **No other GPU jobs running.** The timings are only meaningful when the Orin
+   is idle and in the requested power mode. Kill stale study containers:
+
+```bash
+./study/preflight.sh
+```
+
+Expected: `GPU preflight: 0 active mural containers (0 = clean)`.
+
+3. **Dataset is present.** The study expects nuScenes `trainval` infos and the
+   prepared 250 ms tables. Check them from inside the container:
+
+```bash
+sg docker -c "docker run --rm -v $ROOT:/root/anytime -w /root/anytime/MURAL/tools \
+  mural:jp72-orin bash -lc 'ls -ld ../data/nuscenes/v1.0-trainval/nuscenes_infos_10sweeps_{train,val}.pkl ./nusc_tables_and_dicts/250'"
+```
+
+If those paths are missing, the dataset has not been linked. With the raw
+nuScenes dataset mounted at `/root/anytime/datasets/nuscenes`, run the linking
+step once inside the container:
+
+```bash
+sg docker -c "docker run --rm --network host --runtime nvidia -v $ROOT:/root/anytime \
+  -v /var/lib/nvpmodel/status:/var/lib/nvpmodel/status -w /root/anytime/MURAL/tools \
+  mural:jp72-orin bash -lc 'NUSC_SPLIT=trainval ./runme.sh link'"
+```
+
+In the current workspace this step is already done; the check should pass
+immediately.
+
+4. **Checkpoints are present.** All commands below read checkpoints from
+   `../models/`:
+
+```bash
+ls -l ../models/pillarnet0100_e20.pth \
+      ../models/pillarnet0128_e20.pth \
+      ../models/pillarnet0200_e20.pth \
+      ../models/mural_pillarnet_0100_0128_0200_e20.pth
+```
+
+All four files must exist. They are required by the calibration and sweep
+commands below; the container image/plugin build is already handled by the
+provided scripts.
+
+5. **Power mode.** All reported results use `PMODE=pmode_0002` (8-SM Orin).
+   Make sure the device is in that mode before calibration/sweeps; the
+   commands below pass `PMODE=pmode_0002` explicitly.
 
 ### Clean slate (optional, for a completely fresh run)
 
