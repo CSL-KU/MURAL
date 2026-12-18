@@ -1,6 +1,6 @@
-# mural_plus: densification-aware anytime scheduling
+# MURAL++: densification-aware anytime scheduling
 
-`mural_plus` replaces a suffix of MURAL's sparse 3D backbone with TensorRT dense
+`MURAL++` replaces a suffix of MURAL's sparse 3D backbone with TensorRT dense
 convolutions over the bounding box of the active pillars when that is faster
 and/or lowers the tail latency. The scheduler chooses both the pillar
 resolution and the densification merge point per sample.
@@ -18,7 +18,7 @@ docstrings (`mural_plus.py`, `tail_trt.py`, `dense_trt.py`).
 - Forecast stays serial (`SERIAL_FORECAST=1`) for all forecasting methods.
 - No safety margins, no guard constants, no fitted dense cost.
 - All p99 bounds use `method='lower'` (`tail_wcet`, tables, e2e, baselines).
-- Calibration manifest: 75 scenes x 5 = 375 frames for MURAL m6/plus, m18,
+- Calibration manifest: 75 scenes x 5 = 375 frames for MURAL, MURAL++,
   PillarNet 0.100/0.128/0.200; VALO uses 75 scenes x 10 = 750 samples with one
   tile configuration per sample.
 - Bounds (`e2e_min_ms`, `e2e_p99_ms`) only from canonical full-range frames.
@@ -175,7 +175,7 @@ included):
 
 ## Sweep results (full nuScenes val, 5823 frames, pmode_0002)
 
-| deadline (ms) | MURAL mAP / NDS | MURAL miss% | mural_plus mAP / NDS | plus miss% |
+| deadline (ms) | MURAL mAP / NDS | MURAL miss% | MURAL++ mAP / NDS | MURAL++ miss% |
 |---:|---:|---:|---:|---:|
 | 275 | 0.5683 / 0.6608 | 0.00 | 0.5683 / 0.6608 | 0.00 |
 | 225 | 0.5682 / 0.6609 | 0.00 | 0.5686 / 0.6610 | 0.02 |
@@ -221,7 +221,7 @@ Validation (60 val frames × 6 deadlines, both arms):
 
 Full-val M6 sweep (5823 frames, pmode_0002):
 
-| deadline (ms) | MURAL mAP / NDS | MURAL miss% | mural_plus mAP / NDS | plus miss% |
+| deadline (ms) | MURAL mAP / NDS | MURAL miss% | MURAL++ mAP / NDS | MURAL++ miss% |
 |---:|---:|---:|---:|---:|
 | 275 | 0.5916 / 0.6709 | 0.00 | 0.5916 / 0.6709 | 0.00 |
 | 225 | 0.5916 / 0.6709 | 0.00 | 0.5916 / 0.6709 | 0.00 |
@@ -231,8 +231,7 @@ Full-val M6 sweep (5823 frames, pmode_0002):
 | 75 | 0.0888 / 0.3289 | 68.4 | 0.4223 / 0.5185 | 0.05 |
 
 Current artifacts: `study/sweep_m6` (MURAL / mural_plus),
-`study/sweep_methods` (PillarNet baselines, VALO, MURAL m18 WS+DCO,
-multi-baseline), and `study/results_comparison.csv` plus the mAP/NDS deadline
+`study/sweep_methods` (PillarNet baselines, VALO, multi-baseline), and `study/results_comparison.csv` plus the mAP/NDS deadline
 plots.
 
 ## Notes / open items
@@ -243,7 +242,7 @@ plots.
 - Deadlines 75/80 ms are below the coarsest feasible minimum
   (~54 ms exec + ~50 ms preprocess/scheduling); the sweep set should be
   re-centered (e.g. 275, 225, 175, 150, 130, 110).
-- All comparison methods now run with DCO enabled: MURAL m6/m18, mural_plus,
+- All comparison methods now run with DCO enabled: MURAL, MURAL++,
   PillarNet baselines, PillarNetVALO and PillarNetMultiBaseline.
 - Every MURAL method uses a single dynamic tail engine; per-resolution MURAL
   engines are removed.
