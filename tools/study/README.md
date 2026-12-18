@@ -100,9 +100,10 @@ Entry point: `tools/runme.sh` (`link`, `calib`, `plus`, `validate`, `sweep`).
 
 ## Reproducing the results from scratch
 
-Run from `MURAL/tools`. All runs use the `mural:jp72-orin` container on
-`pmode_0002` (8-SM Orin), fp32 with TF32/FP16 disabled, train split for
-calibration (`CALIBRATION=1`) and val split for evaluation (`CALIBRATION=0`).
+Run from `MURAL/tools`. All runs use the `mural:jp72-orin` container on the selected power mode
+(`PMODE`, shown as `pmode_0002` in examples; replace it with your mode), fp32
+with TF32/FP16 disabled, train split for calibration (`CALIBRATION=1`) and val
+split for evaluation (`CALIBRATION=0`).
 The shared stage partition is MURAL's grid-homogeneous split: stage 1 =
 `conv1` + `conv2` stride conv; stage 2 = `conv2` BN/ReLU + residual blocks +
 `conv3` stride conv; stage 3 = `conv3` BN/ReLU + residual blocks + `conv4`
@@ -180,16 +181,17 @@ All four files must exist. They are required by the calibration and sweep
 commands below; the container image/plugin build is already handled by the
 provided scripts.
 
-5. **Power mode.** All reported results use `PMODE=pmode_0002` (8-SM Orin).
-   Make sure the device is in that mode before calibration/sweeps; the
-   commands below pass `PMODE=pmode_0002` explicitly. The scripts are not
-   hard-coded to that value: set `PMODE=<mode>` consistently for calibration,
-   validation, and sweeps to run under another power mode. Calibration JSONs
-   and pmode-specific TRT engines are named by `PMODE`, and TRT engines are
-   built automatically under the new mode. If you switch PMODE in the same
-   workspace, use fresh calibration/sweep output dirs (or remove old eval
-   outputs) so existing result files from the previous mode are not skipped or
-   overwritten.
+5. **Power mode.** `PMODE` must be set for every run, but it does **not** have
+   to be `pmode_0002`. The reported results were produced with
+   `PMODE=pmode_0002` (8-SM Orin); the commands below use that value as an
+   example. To run under another mode, export it once before starting, e.g.
+   `export PMODE=<your-nvpmodel-mode>`, then use the same value consistently
+   for calibration, validation, and sweeps; do not override it per command.
+   Calibration JSONs and pmode-specific TRT engines are named by `PMODE`, and
+   TRT engines are built automatically under the new mode. If you switch PMODE
+   in the same workspace, use fresh calibration/sweep output dirs (or remove
+   old eval outputs) so existing result files from the previous mode are not
+   skipped or overwritten.
 
 ### Clean slate (optional, for a completely fresh run)
 
